@@ -461,6 +461,9 @@ bool    q4h_m4_load_prefix_state(
 bool    q4h_m4_snapshot_prompt_state(q4h_engine_t *eng, int pos);
 bool    q4h_m4_restore_prompt_state(q4h_engine_t *eng, int expected_pos);
 void    q4h_m4_clear_prompt_snapshot(q4h_engine_t *eng);
+bool    q4h_m4_snapshot_prompt_state_slot(q4h_engine_t *eng, int pos, int slot);
+bool    q4h_m4_restore_prompt_state_slot(q4h_engine_t *eng, int expected_pos, int slot);
+void    q4h_m4_clear_prompt_snapshot_slot(q4h_engine_t *eng, int slot);
 
 // Reactive emergency cold-tail SLRU trim (keeps full SLRU capacity untouched; MADV_FREE_REUSABLE only on coldest CRF tail).
 // pressure_level: 0 = background/proactive, 1 = OS warning (gentle), 2 = OS critical (obeys vm-pageshortage even when avail >= 1500 MiB),

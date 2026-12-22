@@ -115,7 +115,10 @@ enum OpenAIServerHelpers {
         return collapsed.isEmpty ? "forge" : collapsed
     }
 
-    static var modelId: String { "qwen4-35b-a3b-\(deviceSlug)" }
+    static var modelId: String {
+        if let custom = ProcessInfo.processInfo.environment["ANEMLL_MODEL_ID"], !custom.isEmpty { return custom }
+        return "qwen4-35b-a3b-\(deviceSlug)"
+    }
     static var providerId: String { "anemll-\(deviceSlug)" }
 
     static func primaryLanIPv4() -> String? {
@@ -2143,6 +2146,14 @@ final class AnemllServerController: ObservableObject {
                 toolLoopDetected: toolLoop.detected
             )
 
+            var stablePrefixTokens = 0
+            if let lastUser = prompt.range(of: "<|im_start|>user\n", options: .backwards) {
+                let stableString = String(prompt[prompt.startIndex..<lastUser.lowerBound])
+                let stableToks = await sess.tokenize(stableString)
+                let fullToks = await sess.tokenize(prompt)
+                stablePrefixTokens = zip(stableToks, fullToks).prefix(while: { $0.0 == $0.1 }).count
+            }
+
             // Pre-check context overflow before sending HTTP 200 / SSE headers so `pi` can auto-compact cleanly!
             var promptTokCount = await sess.countTokens(prompt) + reqImages.count * 256
             let maxAllowedPrompt = max(1, snapshot.maxCtx - 32)
@@ -2236,6 +2247,7 @@ final class AnemllServerController: ObservableObject {
                         enableMtp: true,
                         thinkingBudget: thinkBudget,
                         snapshotTrimSuffix: enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>",
+                        stablePrefixTokens: stablePrefixTokens,
                         shouldStop: { cancelToken.isCancelled },
                         onPrefillProgress: { progress, liveCtx in
                             Task { @MainActor in
@@ -2381,6 +2393,7 @@ final class AnemllServerController: ObservableObject {
                     enableMtp: true,
                     thinkingBudget: thinkBudget,
                     snapshotTrimSuffix: enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>",
+                    stablePrefixTokens: stablePrefixTokens,
                     shouldStop: { cancelToken.isCancelled },
                     onPrefillProgress: { progress, liveCtx in
                         Task { @MainActor in

@@ -1890,7 +1890,9 @@ struct q4_m4_state {
             gdn_blob.clear();      gdn_blob.shrink_to_fit();
         }
     };
-    M4PromptRamSnapshot prompt_snap;
+    // Slot 0 = legacy pre-suffix snapshot; slots 1..3 = stable-prefix snapshots for distinct prompts/profiles.
+#define Q4H_PROMPT_SNAP_SLOTS 6
+    M4PromptRamSnapshot prompt_snaps[Q4H_PROMPT_SNAP_SLOTS];
     int      fused_next_ane_il = -1;
     uint64_t fused_next_ane_ev = 0;
     bool     fused_next_ane_packed = false;
@@ -9683,7 +9685,7 @@ void q4h_m4_reset(q4h_engine_t *eng) {
     }
     if (s->buf_ple_hist) memset(s->buf_ple_hist.contents, 0, s->buf_ple_hist.length);
     if (s->buf_ple_snap) memset(s->buf_ple_snap.contents, 0, s->buf_ple_snap.length);
-    s->prompt_snap.clear();
+    for (int si = 0; si < Q4H_PROMPT_SNAP_SLOTS; ++si) s->prompt_snaps[si].clear();
     s->fused_next_ane_il = -1;
     s->fused_next_ane_ev = 0;
     if (s->resident_graph_enc) {
@@ -9942,10 +9944,10 @@ bool q4h_m4_load_prefix_state(
     return true;
 }
 
-bool q4h_m4_snapshot_prompt_state(q4h_engine_t *eng, int pos) {
+bool q4h_m4_snapshot_prompt_state_slot(q4h_engine_t *eng, int pos, int slot) {
     if (!eng || !eng->m4_state || pos <= 0) return false;
     auto *s = (q4_m4_state *)eng->m4_state;
-    if (pos > s->max_ctx) return false;
+    if (pos > s->max_ctx || slot < 0 || slot >= Q4H_PROMPT_SNAP_SLOTS) return false;
 
     size_t gdn_total = 0;
     const int active_ping = s->gdn_ping & 1;
@@ -9954,7 +9956,7 @@ bool q4h_m4_snapshot_prompt_state(q4h_engine_t *eng, int pos) {
         gdn_total += s->gdn_conv_state[g].length + s->gdn_rec_state[active_ping][g].length;
     }
 
-    auto &sn = s->prompt_snap;
+    auto &sn = s->prompt_snaps[slot];
     sn.pos = pos;
     sn.mrope_delta = eng->mrope_delta;
     sn.token_history = eng->token_history;
@@ -9982,10 +9984,11 @@ bool q4h_m4_snapshot_prompt_state(q4h_engine_t *eng, int pos) {
     return true;
 }
 
-bool q4h_m4_restore_prompt_state(q4h_engine_t *eng, int expected_pos) {
+bool q4h_m4_restore_prompt_state_slot(q4h_engine_t *eng, int expected_pos, int slot) {
     if (!eng || !eng->m4_state || expected_pos <= 0) return false;
     auto *s = (q4_m4_state *)eng->m4_state;
-    const auto &sn = s->prompt_snap;
+    if (slot < 0 || slot >= Q4H_PROMPT_SNAP_SLOTS) return false;
+    const auto &sn = s->prompt_snaps[slot];
     if (sn.pos != expected_pos) return false;
 
     size_t expected_gdn = 0;
@@ -10037,9 +10040,20 @@ bool q4h_m4_restore_prompt_state(q4h_engine_t *eng, int expected_pos) {
     return true;
 }
 
-void q4h_m4_clear_prompt_snapshot(q4h_engine_t *eng) {
+void q4h_m4_clear_prompt_snapshot_slot(q4h_engine_t *eng, int slot) {
     if (!eng || !eng->m4_state) return;
-    ((q4_m4_state *)eng->m4_state)->prompt_snap.clear();
+    if (slot < 0 || slot >= Q4H_PROMPT_SNAP_SLOTS) return;
+    ((q4_m4_state *)eng->m4_state)->prompt_snaps[slot].clear();
+}
+
+bool q4h_m4_snapshot_prompt_state(q4h_engine_t *eng, int pos) {
+    return q4h_m4_snapshot_prompt_state_slot(eng, pos, 0);
+}
+bool q4h_m4_restore_prompt_state(q4h_engine_t *eng, int expected_pos) {
+    return q4h_m4_restore_prompt_state_slot(eng, expected_pos, 0);
+}
+void q4h_m4_clear_prompt_snapshot(q4h_engine_t *eng) {
+    q4h_m4_clear_prompt_snapshot_slot(eng, 0);
 }
 
 static void m4_unlock_slab_now(q4h_engine_t *eng, q4_m4_state *s, bool pause_until_prefill);

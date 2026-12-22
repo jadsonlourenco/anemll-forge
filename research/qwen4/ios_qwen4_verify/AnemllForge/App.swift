@@ -15,6 +15,24 @@ final class AnemllForgeMacAppDelegate: NSObject, NSApplicationDelegate {
     nonisolated(unsafe) static var cliBenchStarted = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let env = ProcessInfo.processInfo.environment
+        let guiRequested = env["ANEMLL_GUI"] == "1"
+        if guiRequested {
+            // ANEMLL_GUI=1: janela normal e ícone no Dock, mesmo em Server Mode.
+            NSApp.setActivationPolicy(.regular)
+        } else if env["ANEMLL_SERVER_MODE"] == "1" {
+            // Started by start-anemll.sh: no Dock icon, no visible window.
+            // The SwiftUI .onAppear still runs first and boots the HTTP server;
+            // hide only after that window has had time to appear.
+            NSApp.setActivationPolicy(.accessory)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                NSApp.setActivationPolicy(.accessory)
+                for window in NSApp.windows {
+                    window.setFrame(NSRect(x: 32000, y: 32000, width: 1, height: 1), display: false)
+                    window.orderOut(nil)
+                }
+            }
+        }
         let args = ProcessInfo.processInfo.arguments
         if args.contains("-hybrid_full") && args.contains("-autoexit") && !Self.cliBenchStarted {
             Self.cliBenchStarted = true
@@ -30,7 +48,9 @@ final class AnemllForgeMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        !ProcessInfo.processInfo.arguments.contains("-hybrid_full")
+        let env = ProcessInfo.processInfo.environment
+        if env["ANEMLL_SERVER_MODE"] == "1" && env["ANEMLL_GUI"] != "1" { return false }
+        return !ProcessInfo.processInfo.arguments.contains("-hybrid_full")
     }
 
     func applicationWillTerminate(_ notification: Notification) {

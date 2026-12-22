@@ -998,6 +998,14 @@ actor Qwen4HybridSession {
     private var cachedServerTokens: [Int32] = []
     private var cachedServerPromptTokens: [Int32] = []
     private var cachedServerPromptAneBlob: Data = Data()
+    private struct PrefixCheckpoint {
+        let tokens: [Int32]
+        let hash: UInt64
+        let path: String
+        var lastUse: Double
+    }
+    private var prefixCheckpoints: [PrefixCheckpoint] = []
+    private let prefixCheckpointMaxCount = 8
     var contextTokens: Int { pos }
     var msAneGdn: Double = 0
     var msAneQsa: Double = 0
@@ -2075,6 +2083,7 @@ actor Qwen4HybridSession {
     }
 
     func resetConversation() {
+        persistAnchorCheckpointBeforeEvict()
         pos = 0
         cachedServerTokens.removeAll(keepingCapacity: true)
         cachedServerPromptTokens.removeAll(keepingCapacity: true)
@@ -2261,6 +2270,90 @@ actor Qwen4HybridSession {
             }
         }
         return (false, pos, ms)
+    }
+
+    // MARK: - Server prefix checkpoint pool (survives interleaved / unrelated requests)
+
+    private func serverCheckpointDir() -> URL {
+        let dir = ModelWeightsManager.documentsDir.appendingPathComponent("q4_prefix_cache/srv")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func serverCheckpointHash(_ tokens: [Int32]) -> UInt64 {
+        var h = Self.fnv1a64("srv-ckpt|v1|\(aneLayerMask)|\(tokens.count)")
+        for t in tokens {
+            var v = UInt32(bitPattern: t)
+            for _ in 0..<4 {
+                h ^= UInt64(v & 0xFF)
+                h &*= 1099511628211
+                v >>= 8
+            }
+        }
+        return h
+    }
+
+    private func registerServerCheckpoint(tokens: [Int32], hash: UInt64, path: String) {
+        prefixCheckpoints.removeAll { $0.hash == hash }
+        prefixCheckpoints.append(PrefixCheckpoint(tokens: tokens, hash: hash, path: path,
+                                                  lastUse: CFAbsoluteTimeGetCurrent()))
+        while prefixCheckpoints.count > prefixCheckpointMaxCount {
+            let oldest = prefixCheckpoints.enumerated().min {
+                $0.element.lastUse < $1.element.lastUse
+            }!.offset
+            let gone = prefixCheckpoints.remove(at: oldest)
+            try? FileManager.default.removeItem(atPath: gone.path)
+        }
+    }
+
+    /// Saves the current live engine state (QSA KV + GDN + PLE + ANE GDN blob) at `pos == tokens.count`.
+    private func saveServerCheckpoint(tokens: [Int32]) -> Bool {
+        guard !tokens.isEmpty, pos == tokens.count else { return false }
+        let hash = serverCheckpointHash(tokens)
+        let path = serverCheckpointDir()
+            .appendingPathComponent(String(format: "ckpt_%016llx.q4state", hash)).path
+        guard savePrefixState(to: path, prefixHash: hash) else { return false }
+        registerServerCheckpoint(tokens: tokens, hash: hash, path: path)
+        return true
+    }
+
+    /// Before the engine state is overwritten by an unrelated request (background title prompt,
+    /// other profile/session), persist the active anchor (pre-suffix slot-0 snapshot) to disk.
+    /// QSA KV below the anchor is still intact at this point.
+    private func persistAnchorCheckpointBeforeEvict() {
+        defer {
+            cachedServerPromptTokens.removeAll(keepingCapacity: true)
+            cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
+            q4h_m4_clear_prompt_snapshot(eng)
+        }
+        guard !cachedServerPromptTokens.isEmpty else { return }
+        let toks = cachedServerPromptTokens
+        guard q4h_m4_restore_prompt_state(eng, Int32(toks.count)) else { return }
+        if !cachedServerPromptAneBlob.isEmpty { unpackAneGdnStateBlob(cachedServerPromptAneBlob) }
+        pos = toks.count
+        _ = saveServerCheckpoint(tokens: toks)
+    }
+
+    /// Longest checkpoint whose token sequence is a strict prefix of `rawToks`; loads its .q4state
+    /// (QSA KV + GDN + PLE + ANE blob) into the live engine and returns it.
+    private func restoreBestServerCheckpoint(for rawToks: [Int32]) -> PrefixCheckpoint? {
+        while true {
+            var bestIdx: Int? = nil
+            for (i, ck) in prefixCheckpoints.enumerated() {
+                guard ck.tokens.count < rawToks.count else { continue }
+                if let bi = bestIdx, ck.tokens.count <= prefixCheckpoints[bi].tokens.count { continue }
+                if rawToks.prefix(ck.tokens.count).elementsEqual(ck.tokens) { bestIdx = i }
+            }
+            guard let bi = bestIdx else { return nil }
+            let ck = prefixCheckpoints[bi]
+            let loaded = loadPrefixState(from: ck.path, expectedHash: ck.hash)
+            if loaded.ok && loaded.restoredPos == ck.tokens.count {
+                prefixCheckpoints[bi].lastUse = CFAbsoluteTimeGetCurrent()
+                return prefixCheckpoints[bi]
+            }
+            prefixCheckpoints.remove(at: bi)
+            try? FileManager.default.removeItem(atPath: ck.path)
+        }
     }
 
     func resetTimersAndStats() {
@@ -4452,6 +4545,7 @@ actor Qwen4HybridSession {
         thinkingBudget: Int = 0,
         loopGuardReps: Int = 6,
         snapshotTrimSuffix: String? = nil,
+        stablePrefixTokens: Int = 0,
         shouldStop: @escaping @Sendable () async -> Bool,
         onPrefillProgress: (@Sendable (PrefillProgress, Int) -> Void)? = nil,
         onPrefillDone: (@Sendable (Int, Int, Int, Double, Double, Int) -> Void)? = nil,
@@ -4486,12 +4580,42 @@ actor Qwen4HybridSession {
             && rawToks.count > cachedServerTokens.count
             && rawToks.prefix(cachedServerTokens.count).elementsEqual(cachedServerTokens)
 
-        let canRewindPromptSnap = images.isEmpty
+        // Anchor snapshot: state saved right before the previous prompt's assistant suffix (or at the
+        // end of the previous prompt). Checked BEFORE the checkpoint pool: when the client sends back
+        // the previous reply, BPE re-tokenization of that text may differ from the ids the model
+        // actually generated (e.g. "Paris."), which breaks exact continuation — the anchor still
+        // matches the earlier prefix and only the small tail is prefilled.
+        let anchorMatches = images.isEmpty
             && !canContinueExact
             && !cachedServerPromptTokens.isEmpty
             && rawToks.count > cachedServerPromptTokens.count
             && rawToks.prefix(cachedServerPromptTokens.count).elementsEqual(cachedServerPromptTokens)
+        let canRewindPromptSnap = anchorMatches
             && q4h_m4_restore_prompt_state(eng, Int32(cachedServerPromptTokens.count))
+
+        // Any branch that is not an exact/anchor continuation can overwrite KV positions below the
+        // active anchor (background title-generation prompt, other profile/session, tool-loop retries).
+        // Persist the anchor into the checkpoint pool BEFORE touching engine state so the interrupted
+        // conversation can resume from disk instead of re-prefilling ~13k tokens.
+        if !canContinueExact && !canRewindPromptSnap && !cachedServerPromptTokens.isEmpty {
+            persistAnchorCheckpointBeforeEvict()
+            cachedServerTokens.removeAll(keepingCapacity: true)
+        }
+
+        // Longest matching checkpoint from the pool (a strict token prefix of the incoming prompt):
+        // resumes the conversation after an interleaved request, or reuses a warmed profile prefix.
+        var checkpointHit: PrefixCheckpoint? = nil
+        if images.isEmpty && !canContinueExact && !canRewindPromptSnap {
+            checkpointHit = restoreBestServerCheckpoint(for: rawToks)
+        }
+
+        // Stable prefix = system prompt + tool schemas (+ earlier turns). It is the same
+        // across unrelated one-shot questions within a profile, unlike the full prompt.
+        let stableLen = min(max(0, stablePrefixTokens), rawToks.count)
+        let canUseStable = stableLen >= 256 && rawToks.count > stableLen && images.isEmpty
+            && !canContinueExact && !canRewindPromptSnap && checkpointHit == nil
+        var prefixPrefilled = 0
+        var prefixPrefillSec = 0.0
 
         let deltaToks: [Int32]
         let reusedToks: Int
@@ -4505,6 +4629,36 @@ actor Qwen4HybridSession {
             pos = cachedServerPromptTokens.count
             reusedToks = cachedServerPromptTokens.count
             deltaToks = Array(rawToks.dropFirst(cachedServerPromptTokens.count))
+        } else if let ck = checkpointHit {
+            // State (QSA KV + GDN + PLE + ANE blob) was loaded from its .q4state checkpoint file.
+            cachedServerTokens.removeAll(keepingCapacity: true)
+            reusedToks = ck.tokens.count
+            deltaToks = Array(rawToks.dropFirst(ck.tokens.count))
+        } else if canUseStable {
+            resetConversation()
+            let prefix = Array(rawToks.prefix(stableLen))
+            let tPrefix0 = CFAbsoluteTimeGetCurrent()
+            let firstTok = try await prefillTokens(
+                prefix, enableMtp: enableMtp, shouldStop: shouldStop, onProgress: nil
+            )
+            prefixPrefillSec = max(CFAbsoluteTimeGetCurrent() - tPrefix0, 1e-6)
+            if firstTok < 0 {
+                cachedServerTokens.removeAll(keepingCapacity: true)
+                return ServerTurnResult(
+                    fullText: "", promptTokens: rawToks.count, prefilledTokens: stableLen,
+                    reusedTokens: 0, completionTokens: 0,
+                    prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0,
+                    decodeCycles: 0, mtpTokPerCyc: 1, slruHitPct: 0, ctxUsed: pos,
+                    hitEog: false, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0,
+                    cycleProfile: nil
+                )
+            }
+            // Persist this system-prompt prefix so later sessions/profiles (and the warm script)
+            // restore it from disk without re-prefilling the stable prefix.
+            _ = saveServerCheckpoint(tokens: prefix)
+            prefixPrefilled = stableLen
+            reusedToks = 0
+            deltaToks = Array(rawToks.dropFirst(stableLen))
         } else {
             if images.isEmpty { resetConversation() }
             reusedToks = 0
@@ -4540,13 +4694,13 @@ actor Qwen4HybridSession {
             )
             if midTok < 0 {
                 cachedServerTokens.removeAll(keepingCapacity: true)
-                if !canRewindPromptSnap {
+                if !canRewindPromptSnap && !canContinueExact {
                     cachedServerPromptTokens.removeAll(keepingCapacity: true)
                     cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
                     q4h_m4_clear_prompt_snapshot(eng)
                 }
                 return ServerTurnResult(
-                    fullText: "", promptTokens: rawToks.count, prefilledTokens: deltaToks.count, reusedTokens: reusedToks, completionTokens: 0,
+                    fullText: "", promptTokens: rawToks.count, prefilledTokens: deltaToks.count + prefixPrefilled, reusedTokens: reusedToks, completionTokens: 0,
                     prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0, decodeCycles: 0,
                     mtpTokPerCyc: 1, slruHitPct: 0, ctxUsed: pos,
                     hitEog: false, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0,
@@ -4582,13 +4736,13 @@ actor Qwen4HybridSession {
         if nextTok < 0 {
             // Cancelled or truncated during prefill — keep any valid pre-suffix snapshot intact!
             cachedServerTokens.removeAll(keepingCapacity: true)
-            if !canRewindPromptSnap && trimSuffixToks.isEmpty {
+            if !canRewindPromptSnap && !canContinueExact && trimSuffixToks.isEmpty {
                 cachedServerPromptTokens.removeAll(keepingCapacity: true)
                 cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
                 q4h_m4_clear_prompt_snapshot(eng)
             }
             return ServerTurnResult(
-                fullText: "", promptTokens: rawToks.count, prefilledTokens: deltaToks.count, reusedTokens: reusedToks, completionTokens: 0,
+                fullText: "", promptTokens: rawToks.count, prefilledTokens: deltaToks.count + prefixPrefilled, reusedTokens: reusedToks, completionTokens: 0,
                 prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0, decodeCycles: 0,
                 mtpTokPerCyc: 1, slruHitPct: 0, ctxUsed: pos,
                 hitEog: false, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0,
@@ -4596,10 +4750,11 @@ actor Qwen4HybridSession {
             )
         }
         cachedServerTokens = rawToks
-        let preSec = max(CFAbsoluteTimeGetCurrent() - tPre0, 1e-6)
-        let preTps = Double(deltaToks.count) / preSec
+        let preSec = max(CFAbsoluteTimeGetCurrent() - tPre0 + prefixPrefillSec, 1e-6)
+        let prefilledTotal = deltaToks.count + prefixPrefilled
+        let preTps = Double(prefilledTotal) / preSec
         _ = totalSessionAneCalls
-        onPrefillDone?(rawToks.count, deltaToks.count, reusedToks, preSec, preTps, pos)
+        onPrefillDone?(rawToks.count, prefilledTotal, reusedToks, preSec, preTps, pos)
 
         resetTimersAndStats()
         liveDecodeProfileLock.withLock { $0 = nil }
@@ -4861,7 +5016,7 @@ actor Qwen4HybridSession {
         return ServerTurnResult(
             fullText: fullText,
             promptTokens: rawToks.count,
-            prefilledTokens: deltaToks.count,
+            prefilledTokens: prefilledTotal,
             reusedTokens: reusedToks,
             completionTokens: genCount,
             prefillSeconds: preSec,
