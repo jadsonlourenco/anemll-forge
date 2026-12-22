@@ -996,14 +996,33 @@ actor Qwen4HybridSession {
         }
     }
     private var cachedServerTokens: [Int32] = []
+    private var cachedServerVisionSig: UInt64 = 0
     private var cachedServerPromptTokens: [Int32] = []
+    private var cachedServerPromptVisionSig: UInt64 = 0
     private var cachedServerPromptAneBlob: Data = Data()
     private struct PrefixCheckpoint {
         let tokens: [Int32]
         let hash: UInt64
         let path: String
         var lastUse: Double
+        let visionSig: UInt64
     }
+    /// Vision spans of a multimodal prompt, in prompt-token index space (startTok = index in `tokens`).
+    struct VisionSpanPlan: Sendable {
+        let startTok: Int
+        let tokenCount: Int
+        let gridH: Int
+        let gridW: Int
+        let imageHash: UInt64
+        let embeddings: [Float]
+    }
+    private struct VisionCachedImage {
+        let hash: UInt64
+        let encoded: Qwen4EncodedImage
+        var lastUse: Double
+    }
+    private var visionImageCache: [VisionCachedImage] = []
+    private let visionImageCacheMax = 8
     private var prefixCheckpoints: [PrefixCheckpoint] = []
     private let prefixCheckpointMaxCount = 8
     var contextTokens: Int { pos }
@@ -2086,7 +2105,9 @@ actor Qwen4HybridSession {
         persistAnchorCheckpointBeforeEvict()
         pos = 0
         cachedServerTokens.removeAll(keepingCapacity: true)
+        cachedServerVisionSig = 0
         cachedServerPromptTokens.removeAll(keepingCapacity: true)
+        cachedServerPromptVisionSig = 0
         cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
         useRetrievalDrafts = false
         q4h_m4_reset(eng)
@@ -2280,8 +2301,8 @@ actor Qwen4HybridSession {
         return dir
     }
 
-    private func serverCheckpointHash(_ tokens: [Int32]) -> UInt64 {
-        var h = Self.fnv1a64("srv-ckpt|v1|\(aneLayerMask)|\(tokens.count)")
+    private func serverCheckpointHash(_ tokens: [Int32], visionSig: UInt64) -> UInt64 {
+        var h = Self.fnv1a64("srv-ckpt|v2|\(aneLayerMask)|\(tokens.count)|\(visionSig)")
         for t in tokens {
             var v = UInt32(bitPattern: t)
             for _ in 0..<4 {
@@ -2293,10 +2314,10 @@ actor Qwen4HybridSession {
         return h
     }
 
-    private func registerServerCheckpoint(tokens: [Int32], hash: UInt64, path: String) {
+    private func registerServerCheckpoint(tokens: [Int32], hash: UInt64, path: String, visionSig: UInt64) {
         prefixCheckpoints.removeAll { $0.hash == hash }
         prefixCheckpoints.append(PrefixCheckpoint(tokens: tokens, hash: hash, path: path,
-                                                  lastUse: CFAbsoluteTimeGetCurrent()))
+                                                  lastUse: CFAbsoluteTimeGetCurrent(), visionSig: visionSig))
         while prefixCheckpoints.count > prefixCheckpointMaxCount {
             let oldest = prefixCheckpoints.enumerated().min {
                 $0.element.lastUse < $1.element.lastUse
@@ -2307,13 +2328,13 @@ actor Qwen4HybridSession {
     }
 
     /// Saves the current live engine state (QSA KV + GDN + PLE + ANE GDN blob) at `pos == tokens.count`.
-    private func saveServerCheckpoint(tokens: [Int32]) -> Bool {
+    private func saveServerCheckpoint(tokens: [Int32], visionSig: UInt64) -> Bool {
         guard !tokens.isEmpty, pos == tokens.count else { return false }
-        let hash = serverCheckpointHash(tokens)
+        let hash = serverCheckpointHash(tokens, visionSig: visionSig)
         let path = serverCheckpointDir()
             .appendingPathComponent(String(format: "ckpt_%016llx.q4state", hash)).path
         guard savePrefixState(to: path, prefixHash: hash) else { return false }
-        registerServerCheckpoint(tokens: tokens, hash: hash, path: path)
+        registerServerCheckpoint(tokens: tokens, hash: hash, path: path, visionSig: visionSig)
         return true
     }
 
@@ -2323,25 +2344,28 @@ actor Qwen4HybridSession {
     private func persistAnchorCheckpointBeforeEvict() {
         defer {
             cachedServerPromptTokens.removeAll(keepingCapacity: true)
+            cachedServerPromptVisionSig = 0
             cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
             q4h_m4_clear_prompt_snapshot(eng)
         }
         guard !cachedServerPromptTokens.isEmpty else { return }
         let toks = cachedServerPromptTokens
+        let vsig = cachedServerPromptVisionSig
         guard q4h_m4_restore_prompt_state(eng, Int32(toks.count)) else { return }
         if !cachedServerPromptAneBlob.isEmpty { unpackAneGdnStateBlob(cachedServerPromptAneBlob) }
         pos = toks.count
-        _ = saveServerCheckpoint(tokens: toks)
+        _ = saveServerCheckpoint(tokens: toks, visionSig: vsig)
     }
 
     /// Longest checkpoint whose token sequence is a strict prefix of `rawToks`; loads its .q4state
     /// (QSA KV + GDN + PLE + ANE blob) into the live engine and returns it.
-    private func restoreBestServerCheckpoint(for rawToks: [Int32]) -> PrefixCheckpoint? {
+    private func restoreBestServerCheckpoint(for rawToks: [Int32], spans: [VisionSpanPlan]) -> PrefixCheckpoint? {
         while true {
             var bestIdx: Int? = nil
             for (i, ck) in prefixCheckpoints.enumerated() {
                 guard ck.tokens.count < rawToks.count else { continue }
                 if let bi = bestIdx, ck.tokens.count <= prefixCheckpoints[bi].tokens.count { continue }
+                guard visionSignature(spans, before: ck.tokens.count) == ck.visionSig else { continue }
                 if rawToks.prefix(ck.tokens.count).elementsEqual(ck.tokens) { bestIdx = i }
             }
             guard let bi = bestIdx else { return nil }
@@ -4088,28 +4112,50 @@ actor Qwen4HybridSession {
         return enc
     }
 
-    /// Encodes attached images on CoreAI ANE, injects `<|vision_start|><|image_pad|>...<|vision_end|>`
-    /// tokens into the prompt stream, and registers each vision embedding span on `eng`.
-    func encodeAndTokenizeMultimodal(
+    /// FNV-1a over raw image bytes + parameters: identifies identical image inputs for cache + prefix signatures.
+    private static func visionContentHash(_ data: Data, maxTokens: Int) -> UInt64 {
+        var h = Self.fnv1a64("vis-img|v1|\(maxTokens)|\(data.count)|")
+        data.withUnsafeBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            for i in 0..<p.count {
+                h ^= UInt64(p[i])
+                h &*= 1099511628211
+            }
+        }
+        return h
+    }
+
+    /// Builds the multimodal prompt token stream + vision span plans WITHOUT touching engine state.
+    /// Encoded images are cached by content hash (identical image bytes across turns cost 0 ms).
+    func planMultimodal(
         promptText: String,
         images: [Data],
         maxTokensPerImage: Int = 256,
         onVisionStatus: (@Sendable (String) -> Void)? = nil
-    ) async throws -> (tokens: [Int32], totalVisionMs: Double, totalVisionTokens: Int) {
-        guard !images.isEmpty else {
-            return (tokenize(promptText), 0.0, 0)
-        }
-        let encoder = try getOrLoadVisionEncoder()
-        var encoded: [Qwen4EncodedImage] = []
+    ) async throws -> (tokens: [Int32], spans: [VisionSpanPlan], visionMs: Double, visionTokens: Int) {
+        guard !images.isEmpty else { return (tokenize(promptText), [], 0.0, 0) }
+        var encoded: [(img: Qwen4EncodedImage, hash: UInt64)] = []
         encoded.reserveCapacity(images.count)
         var totalMs = 0.0
         var totalVisToks = 0
+        let now0 = CFAbsoluteTimeGetCurrent()
         for (idx, data) in images.enumerated() {
             let prefix = images.count > 1 ? "Image \(idx + 1)/\(images.count): " : ""
+            let hash = Self.visionContentHash(data, maxTokens: maxTokensPerImage)
+            if let ci = visionImageCache.firstIndex(where: { $0.hash == hash }) {
+                visionImageCache[ci].lastUse = now0
+                let hit = visionImageCache[ci].encoded
+                encoded.append((hit, hash))
+                totalVisToks += hit.tokenCount
+                print(String(format: "[vision] image %d/%d: cached (grid %dx%d, %d tok, bucket n%d)",
+                             idx + 1, images.count, hit.gridH, hit.gridW, hit.tokenCount, hit.bucketPatches))
+                continue
+            }
+            let encoder = try getOrLoadVisionEncoder()
             let res = try await encoder.encodeImageData(data, maxTokens: maxTokensPerImage) { msg in
                 onVisionStatus?(prefix + msg)
             }
-            encoded.append(res)
+            encoded.append((res, hash))
             totalMs += res.encodeMs
             totalVisToks += res.tokenCount
             let visChunks = UInt64(Qwen4VisionEncoder.chunkFileNames.count)
@@ -4120,6 +4166,11 @@ actor Qwen4HybridSession {
             print(String(format: "[vision] image %d/%d: %dx%d -> grid %dx%d (%d tok, bucket n%d) in %.1f ms",
                          idx + 1, images.count, res.resizedWidth, res.resizedHeight,
                          res.gridH, res.gridW, res.tokenCount, res.bucketPatches, res.encodeMs))
+            visionImageCache.append(VisionCachedImage(hash: hash, encoded: res, lastUse: now0))
+            while visionImageCache.count > visionImageCacheMax {
+                let oldest = visionImageCache.enumerated().min { $0.element.lastUse < $1.element.lastUse }!.offset
+                visionImageCache.remove(at: oldest)
+            }
         }
 
         // Split promptText around `<|vision_start|><|image_pad|><|vision_end|>` placeholders if present,
@@ -4148,30 +4199,79 @@ actor Qwen4HybridSession {
         }
 
         var tokens: [Int32] = []
+        var spans: [VisionSpanPlan] = []
         tokens.reserveCapacity(promptText.utf8.count / 3 + totalVisToks + encoded.count * 2 + 16)
         for i in 0..<segments.count {
             if !segments[i].isEmpty {
                 tokens.append(contentsOf: tokenize(segments[i]))
             }
             if i < encoded.count {
-                let img = encoded[i]
+                let item = encoded[i]
+                let img = item.img
                 tokens.append(Qwen4VisionEncoder.visionStartTokenId)
-                let spanStart = pos + tokens.count
+                let spanStartTok = tokens.count
                 tokens.append(contentsOf: repeatElement(Qwen4VisionEncoder.imagePadTokenId, count: img.tokenCount))
                 tokens.append(Qwen4VisionEncoder.visionEndTokenId)
-                img.embeddings.withUnsafeBufferPointer { ptr in
-                    q4h_m4_add_vision_span(
-                        eng,
-                        Int32(spanStart),
-                        Int32(img.tokenCount),
-                        Int32(img.gridH),
-                        Int32(img.gridW),
-                        ptr.baseAddress
-                    )
-                }
+                spans.append(VisionSpanPlan(startTok: spanStartTok, tokenCount: img.tokenCount,
+                                            gridH: img.gridH, gridW: img.gridW,
+                                            imageHash: item.hash, embeddings: img.embeddings))
             }
         }
-        return (tokens, totalMs, totalVisToks)
+        return (tokens, spans, totalMs, totalVisToks)
+    }
+
+    /// Signature of the vision spans fully inside a token prefix; nil if the boundary cuts a span.
+    func visionSignature(_ spans: [VisionSpanPlan], before len: Int) -> UInt64? {
+        var h = Self.fnv1a64("vsig|v1|\(len)|\(aneLayerMask)")
+        func mix(_ v: UInt64) {
+            var x = v
+            for _ in 0..<8 { h ^= (x & 0xFF); h &*= 1099511628211; x >>= 8 }
+        }
+        for sp in spans {
+            let end = sp.startTok + sp.tokenCount
+            if sp.startTok < len && end > len { return nil }
+            if end <= len {
+                mix(UInt64(sp.startTok))
+                mix(UInt64(sp.tokenCount))
+                mix(sp.imageHash)
+            }
+        }
+        return h
+    }
+
+    func visionSignatureFull(_ spans: [VisionSpanPlan], promptLen: Int) -> UInt64 {
+        return visionSignature(spans, before: promptLen) ?? Self.fnv1a64("vsig-cut|\(promptLen)")
+    }
+
+    /// Registers the spans overlapping token indices [fromTok, ...) at absolute positions
+    /// `tokenIndexOffset + startTok` (server prompts: offset 0; interactive turns: offset == `pos`).
+    private func setVisionSpans(_ spans: [VisionSpanPlan], tokenIndexOffset: Int, fromTok: Int) {
+        q4h_m4_clear_vision_spans(eng)
+        for sp in spans {
+            let end = sp.startTok + sp.tokenCount
+            if end <= fromTok { continue }
+            let absStart = tokenIndexOffset + sp.startTok
+            sp.embeddings.withUnsafeBufferPointer { ptr in
+                q4h_m4_add_vision_span(eng, Int32(absStart), Int32(sp.tokenCount),
+                                       Int32(sp.gridH), Int32(sp.gridW), ptr.baseAddress)
+            }
+        }
+    }
+
+    /// Legacy helper (Agent/interactive UI): encode, tokenize and register ALL spans relative to current pos.
+    func encodeAndTokenizeMultimodal(
+        promptText: String,
+        images: [Data],
+        maxTokensPerImage: Int = 256,
+        onVisionStatus: (@Sendable (String) -> Void)? = nil
+    ) async throws -> (tokens: [Int32], totalVisionMs: Double, totalVisionTokens: Int) {
+        guard !images.isEmpty else {
+            return (tokenize(promptText), 0.0, 0)
+        }
+        let plan = try await planMultimodal(promptText: promptText, images: images,
+                                            maxTokensPerImage: maxTokensPerImage, onVisionStatus: onVisionStatus)
+        setVisionSpans(plan.spans, tokenIndexOffset: pos, fromTok: 0)
+        return (plan.tokens, plan.visionMs, plan.visionTokens)
     }
 
     func generateTurn(
@@ -4553,12 +4653,15 @@ actor Qwen4HybridSession {
     ) async throws -> ServerTurnResult {
         let maxPrompt = max(1, ctxLimit - 32)
         let rawToks: [Int32]
+        var visionSpans: [VisionSpanPlan] = []
         if images.isEmpty {
             rawToks = tokenize(promptText)
         } else {
-            resetConversation()
-            let mm = try await encodeAndTokenizeMultimodal(promptText: promptText, images: images)
-            rawToks = mm.tokens
+            // Encode (cached by image content hash) + build token plan WITHOUT resetting: the
+            // vision-aware prefix cache below decides whether the prefix can be reused.
+            let plan = try await planMultimodal(promptText: promptText, images: images)
+            rawToks = plan.tokens
+            visionSpans = plan.spans
         }
         if rawToks.count > maxPrompt {
             throw ServerContextLengthExceededError(promptTokens: rawToks.count, contextLimit: ctxLimit)
@@ -4574,22 +4677,22 @@ actor Qwen4HybridSession {
         }
         defer { endDecode() }
 
-        let canContinueExact = images.isEmpty
-            && !cachedServerTokens.isEmpty
+        let canContinueExact = !cachedServerTokens.isEmpty
             && pos == cachedServerTokens.count
             && rawToks.count > cachedServerTokens.count
             && rawToks.prefix(cachedServerTokens.count).elementsEqual(cachedServerTokens)
+            && visionSignature(visionSpans, before: cachedServerTokens.count) == cachedServerVisionSig
 
         // Anchor snapshot: state saved right before the previous prompt's assistant suffix (or at the
         // end of the previous prompt). Checked BEFORE the checkpoint pool: when the client sends back
         // the previous reply, BPE re-tokenization of that text may differ from the ids the model
         // actually generated (e.g. "Paris."), which breaks exact continuation — the anchor still
         // matches the earlier prefix and only the small tail is prefilled.
-        let anchorMatches = images.isEmpty
-            && !canContinueExact
+        let anchorMatches = !canContinueExact
             && !cachedServerPromptTokens.isEmpty
             && rawToks.count > cachedServerPromptTokens.count
             && rawToks.prefix(cachedServerPromptTokens.count).elementsEqual(cachedServerPromptTokens)
+            && visionSignature(visionSpans, before: cachedServerPromptTokens.count) == cachedServerPromptVisionSig
         let canRewindPromptSnap = anchorMatches
             && q4h_m4_restore_prompt_state(eng, Int32(cachedServerPromptTokens.count))
 
@@ -4605,15 +4708,18 @@ actor Qwen4HybridSession {
         // Longest matching checkpoint from the pool (a strict token prefix of the incoming prompt):
         // resumes the conversation after an interleaved request, or reuses a warmed profile prefix.
         var checkpointHit: PrefixCheckpoint? = nil
-        if images.isEmpty && !canContinueExact && !canRewindPromptSnap {
-            checkpointHit = restoreBestServerCheckpoint(for: rawToks)
+        if !canContinueExact && !canRewindPromptSnap {
+            checkpointHit = restoreBestServerCheckpoint(for: rawToks, spans: visionSpans)
         }
 
         // Stable prefix = system prompt + tool schemas (+ earlier turns). It is the same
         // across unrelated one-shot questions within a profile, unlike the full prompt.
         let stableLen = min(max(0, stablePrefixTokens), rawToks.count)
-        let canUseStable = stableLen >= 256 && rawToks.count > stableLen && images.isEmpty
+        let stablePrefixVisionSig = visionSignature(visionSpans, before: stableLen)
+        let stablePrefixTextOnly = visionSpans.allSatisfy { $0.startTok >= stableLen }
+        let canUseStable = stableLen >= 256 && rawToks.count > stableLen
             && !canContinueExact && !canRewindPromptSnap && checkpointHit == nil
+            && stablePrefixTextOnly && stablePrefixVisionSig != nil
         var prefixPrefilled = 0
         var prefixPrefillSec = 0.0
 
@@ -4655,15 +4761,21 @@ actor Qwen4HybridSession {
             }
             // Persist this system-prompt prefix so later sessions/profiles (and the warm script)
             // restore it from disk without re-prefilling the stable prefix.
-            _ = saveServerCheckpoint(tokens: prefix)
+            if let pvs = stablePrefixVisionSig {
+                _ = saveServerCheckpoint(tokens: prefix, visionSig: pvs)
+            }
             prefixPrefilled = stableLen
             reusedToks = 0
             deltaToks = Array(rawToks.dropFirst(stableLen))
         } else {
-            if images.isEmpty { resetConversation() }
+            resetConversation()
             reusedToks = 0
             deltaToks = rawToks
         }
+
+        // Register the vision spans overlapping the delta region [pos, rawToks.count).
+        // In server prompts token index == absolute position (prefix restored from 0..<pos).
+        setVisionSpans(visionSpans, tokenIndexOffset: 0, fromTok: pos)
 
         // If the prompt ends with a transient suffix (e.g. `<|im_start|>assistant\n<think>\n` that `pi` omits
         // or replaces with `<|im_start|>user\n...` when a turn is ESC-aborted), snapshot the GDN+PLE state
@@ -4696,9 +4808,11 @@ actor Qwen4HybridSession {
                 cachedServerTokens.removeAll(keepingCapacity: true)
                 if !canRewindPromptSnap && !canContinueExact {
                     cachedServerPromptTokens.removeAll(keepingCapacity: true)
+                    cachedServerPromptVisionSig = 0
                     cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
                     q4h_m4_clear_prompt_snapshot(eng)
                 }
+                cachedServerVisionSig = 0
                 return ServerTurnResult(
                     fullText: "", promptTokens: rawToks.count, prefilledTokens: deltaToks.count + prefixPrefilled, reusedTokens: reusedToks, completionTokens: 0,
                     prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0, decodeCycles: 0,
@@ -4709,6 +4823,7 @@ actor Qwen4HybridSession {
             }
             if q4h_m4_snapshot_prompt_state(eng, Int32(pos)) {
                 cachedServerPromptTokens = Array(rawToks.dropLast(trimSuffixToks.count))
+                cachedServerPromptVisionSig = visionSignature(visionSpans, before: cachedServerPromptTokens.count) ?? 0
                 cachedServerPromptAneBlob = packAneGdnStateBlob()
             }
             nextTok = try await prefillTokens(
@@ -4730,14 +4845,17 @@ actor Qwen4HybridSession {
             )
             if nextTok >= 0 && !keepExistingPreSuffixSnap && q4h_m4_snapshot_prompt_state(eng, Int32(pos)) {
                 cachedServerPromptTokens = rawToks
+                cachedServerPromptVisionSig = visionSignatureFull(visionSpans, promptLen: rawToks.count)
                 cachedServerPromptAneBlob = packAneGdnStateBlob()
             }
         }
         if nextTok < 0 {
             // Cancelled or truncated during prefill — keep any valid pre-suffix snapshot intact!
             cachedServerTokens.removeAll(keepingCapacity: true)
+            cachedServerVisionSig = 0
             if !canRewindPromptSnap && !canContinueExact && trimSuffixToks.isEmpty {
                 cachedServerPromptTokens.removeAll(keepingCapacity: true)
+                cachedServerPromptVisionSig = 0
                 cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
                 q4h_m4_clear_prompt_snapshot(eng)
             }
@@ -4750,6 +4868,7 @@ actor Qwen4HybridSession {
             )
         }
         cachedServerTokens = rawToks
+        cachedServerVisionSig = visionSignatureFull(visionSpans, promptLen: rawToks.count)
         let preSec = max(CFAbsoluteTimeGetCurrent() - tPre0 + prefixPrefillSec, 1e-6)
         let prefilledTotal = deltaToks.count + prefixPrefilled
         let preTps = Double(prefilledTotal) / preSec

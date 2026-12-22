@@ -9728,6 +9728,8 @@ struct Q4PrefixStateHeader {
     uint32_t version;
     int32_t  pos;
     int32_t  gdn_ping;
+    int32_t  mrope_delta;
+    int32_t  reserved0;
     uint64_t ane_layer_mask;
     uint64_t prefix_hash;
     uint32_t n_tok_hist;
@@ -9786,9 +9788,10 @@ bool q4h_m4_save_prefix_state(
 
     Q4PrefixStateHeader hdr{};
     hdr.magic              = 0x54533451U; // "Q4ST"
-    hdr.version            = 1U | ((uint32_t)s->kv_fmt << 8);
+    hdr.version            = 2U | ((uint32_t)s->kv_fmt << 8);
     hdr.pos                = (int32_t)pos;
     hdr.gdn_ping           = (int32_t)(s->gdn_ping & 1);
+    hdr.mrope_delta        = (int32_t)eng->mrope_delta;
     hdr.ane_layer_mask     = s->ane_layer_mask;
     hdr.prefix_hash        = prefix_hash;
     hdr.n_tok_hist         = (uint32_t)eng->token_history.size();
@@ -9873,7 +9876,7 @@ bool q4h_m4_load_prefix_state(
     for (int g = 0; g < M4_N_GDN; g++) if (s->gdn_rec_state[0][g]) n_gpu_gdn++;
     for (int q = 0; q < M4_N_QSA; q++) if (s->qsa_k[q] && s->qsa_v[q]) n_gpu_qsa++;
 
-    const uint32_t expect_ver = 1U | ((uint32_t)s->kv_fmt << 8);
+    const uint32_t expect_ver = 2U | ((uint32_t)s->kv_fmt << 8);
     if (hdr.magic != 0x54533451U || hdr.version != expect_ver ||
         hdr.ane_layer_mask != s->ane_layer_mask ||
         hdr.prefix_hash != expected_hash ||
@@ -9890,6 +9893,7 @@ bool q4h_m4_load_prefix_state(
     }
 
     q4h_m4_reset(eng);
+    eng->mrope_delta = hdr.mrope_delta;
     eng->token_history.resize(hdr.n_tok_hist);
 
     bool ok = true;
