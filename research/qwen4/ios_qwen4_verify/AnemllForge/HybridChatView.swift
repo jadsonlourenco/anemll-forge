@@ -164,7 +164,7 @@ final class HybridChatViewModel: ObservableObject {
             return fmt
         }
         let hw = HardwareProfile.current()
-        return (hw.isMac && hw.physicalRamGB < 10.0) ? .kv8 : .fp16
+        return (hw.physicalRamGB < 10.0) ? .kv8 : .fp16
     }()
     @Published var naxInt8Prefill: Bool = {
         if UserDefaults.standard.object(forKey: "q4_nax_i8_prefill_v1") != nil {
@@ -3547,10 +3547,15 @@ struct HybridChatView: View {
                     labelSize: lblSz,
                     scrollable: isCompactPortrait
                 )
+                let isLpm = ProcessInfo.processInfo.isLowPowerModeEnabled
+                let thermText = isLpm ? "\(vm.thermal)·LPM" : vm.thermal
+                let thermColor: Color = vm.thermal == "nominal"
+                    ? (isLpm ? .yellow : .green)
+                    : (vm.thermal == "fair" ? .yellow : (vm.thermal == "serious" ? .orange : .red))
                 let thermTile = metricPill(
                     "Temp",
-                    vm.thermal,
-                    vm.thermal == "nominal" ? .green : (vm.thermal == "fair" ? .yellow : (vm.thermal == "serious" ? .orange : .red)),
+                    thermText,
+                    thermColor,
                     valSize: thermValSz,
                     labelSize: lblSz,
                     scrollable: isCompactPortrait

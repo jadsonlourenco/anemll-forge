@@ -56,8 +56,9 @@ let hybridTetrisShortcut = "Make a game of tetris in HTML"
 // with the expert cache. Leave extra headroom on the ~6.44 GB iOS budget.
 let hybridDefaultExpertCapMiB: Int = {
     let hw = HardwareProfile.current()
-    if hw.isMac && hw.physicalRamGB < 10.0 {
-        return 1792
+    if hw.physicalRamGB < 10.0 {
+        // 8 GB MacBook Neo (A18 Pro): 1792 MiB; 8 GB iOS (A17 Pro / A18): 1920 MiB (-128 MiB compensated for 65.6 MB HEAD1B)
+        return hw.isMac ? 1792 : 1920
     }
     let limitMB = hybridPhysFootprintMBPublic() + hybridAvailMemMBPublic()
     if limitMB > 0 && limitMB < 6700 {
@@ -495,6 +496,13 @@ private final class AneShExpRunner: @unchecked Sendable {
     var waitMs: Double = 0
 
     init(url: URL, dev: MTLDevice, eng: OpaquePointer, prefillRows: Int? = nil) async throws {
+        if CoreAICacheGuard.noCacheMutations {
+            throw NSError(
+                domain: "Qwen4Hybrid",
+                code: 92,
+                userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids AneShExpRunner CoreAI loading"]
+            )
+        }
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let env = ProcessInfo.processInfo.environment
         let worker = env["Q4H_ANE_SH_WORKER"] == "1"
@@ -1530,6 +1538,7 @@ actor Qwen4HybridSession {
         onProgress: @escaping @Sendable (Int, Int, String) -> Void,
         onRecompileNotice: (@Sendable (String) -> Void)? = nil
     ) async throws -> Int {
+        if CoreAICacheGuard.noCacheMutations { return 0 }
         await streamCompileGate.acquire()
         defer { Task { await streamCompileGate.release() } }
         try Task.checkCancellation()
@@ -1591,6 +1600,13 @@ actor Qwen4HybridSession {
         eng: OpaquePointer,
         onProgress: @escaping @Sendable (String) -> Void
     ) async throws -> ([AIModel], [LayerSlot?]) {
+        if CoreAICacheGuard.noCacheMutations && (!chunkIndices.isEmpty || aneMask != 0) {
+            throw NSError(
+                domain: "Qwen4Hybrid",
+                code: 91,
+                userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids loading/compiling CoreAI ANE chunks (mask=0x\(String(aneMask, radix: 16)))"]
+            )
+        }
         let t0 = CFAbsoluteTimeGetCurrent()
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let aneOpts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
@@ -1672,11 +1688,14 @@ actor Qwen4HybridSession {
                 setenv("Q4H_I8_PREFILL", "0", 1)
             }
         }
+        let noCacheMutations = CoreAICacheGuard.noCacheMutations
         let fm = FileManager.default
         let docs = ModelWeightsManager.documentsDir
-        for oldName in ["ane_h19p_lut4", "ane_h19p_p128", "ane_h19p_t6_p128", "ane_h19p_m2", "ane_h19p_m2_p32", "ane_h19p_m2_p64_2d", "ane_h19p_m2_p64_lut6", "ane_h19p_m2_p64_lut4", "ane_h19p_m2_probe_int8", "ane_h19p_m2_probe_p128", "ane_h19p_m2_probe_p256", "ane_h19p_m2_t6_b6_probe", "ane_h19p_m2_t6_b8_probe", "ane_h19p_m2_p64_int8/small_weights_compact_v1.bin", "ane_h19p_m2_p64_int8/small_weights_compact_v1.json"] {
-            let oldDir = docs.appendingPathComponent(oldName)
-            if fm.fileExists(atPath: oldDir.path) { try? fm.removeItem(at: oldDir) }
+        if !noCacheMutations {
+            for oldName in ["ane_h19p_lut4", "ane_h19p_p128", "ane_h19p_t6_p128", "ane_h19p_m2", "ane_h19p_m2_p32", "ane_h19p_m2_p64_2d", "ane_h19p_m2_p64_lut6", "ane_h19p_m2_p64_lut4", "ane_h19p_m2_probe_int8", "ane_h19p_m2_probe_p128", "ane_h19p_m2_probe_p256", "ane_h19p_m2_t6_b6_probe", "ane_h19p_m2_t6_b8_probe", "ane_h19p_m2_p64_int8/small_weights_compact_v1.bin", "ane_h19p_m2_p64_int8/small_weights_compact_v1.json"] {
+                let oldDir = docs.appendingPathComponent(oldName)
+                if fm.fileExists(atPath: oldDir.path) { try? fm.removeItem(at: oldDir) }
+            }
         }
         let procArgs = ProcessInfo.processInfo.arguments
         let forceP64 = procArgs.contains("-ane_pf_p64")
@@ -1762,55 +1781,91 @@ actor Qwen4HybridSession {
         try Task.checkCancellation()
         let settings = ProcessInfo.processInfo.environment
 
-        // Hard pre-CoreAI safety guard (runs BEFORE q4h_init so incompatible bundles fail fast with ~0 RAM allocated):
-        // never feed iOS 27.2-compiled (MPSGraph 7.1+ / coreai-build-3605+) bundles into CoreAI on iOS 27.0 / 27.1.
-        if !ModelWeightsManager.isIOS27_2OrLater {
-            let incompatible = ModelWeightsManager.findIncompatible27_2Bundles()
-            if !incompatible.isEmpty {
-                let sample = incompatible.first.map { "\($0.bundleName): \($0.detail)" } ?? "27.2+"
-                _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+        if noCacheMutations {
+            if mask != 0 || !chunkIndices.isEmpty {
                 throw NSError(
                     domain: "Qwen4Hybrid",
-                    code: 27,
-                    userInfo: [NSLocalizedDescriptionKey: "Incompatible iOS 27.2 CoreAI ANE bundle (\(sample)) on iOS \(ModelWeightsManager.detectedIOSVersion). CoreAI & Metal caches were purged — download the compatible '27.0' branch ANE bundles."]
+                    code: 91,
+                    userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations requires -ane_layers 0 (got mask=0x\(String(mask, radix: 16)), chunks=\(chunkIndices.count))"]
                 )
             }
-        }
-
-        // Proactive versioned CoreAI cache audit + startup pre-verification/pre-compilation of ALL installed ANE
-        // bundles (decode + shared expert + all 10 long-context prefill chunks) BEFORE q4h_init allocates Metal/SLRU RAM.
-        // This guarantees any OS/app update or iOS cache eviction is detected and recompiled at launch ("on login"),
-        // never mid-inference on the first 2K/4K prefill!
-        let cacheAudit = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(
-            docs: docs,
-            deviceArch: AIModel.deviceArchitectureName
-        )
-        if cacheAudit.requiresRecompile, let reason = cacheAudit.reason {
-            let compileHint = ModelWeightsManager.usesShExpOnlyAne
-                ? "Compiling CoreAI ANE cache now (~10–25s). Future launches load from cache in <1s."
-                : "Compiling all decode, shared-expert, and prefill CoreAI ANE bundles now at startup so first prefill runs at full speed."
-            let notice = "\(reason). \(cacheAudit.purgedOldCache ? "Old ANE cache was automatically removed. " : "")\(compileHint)"
-            print("[CoreAICache] RECOMPILE REQUIRED: \(notice)")
-            fflush(stdout)
-            onCacheRecompileNotice?(notice)
-            onProgress("CoreAI recompile required: \(reason)...")
-        }
-
-        // Zero-ANE machines (M3, M5 Max / Ultra) have no LLM bundles, but the optional Vision Adapter still runs on
-        // the ANE: verify / compile it at startup too, or its first image pays the compile.
-        if (!ModelWeightsManager.usesZeroAne || ModelWeightsManager.hasVisionAdapter()) && settings["Q4H_SKIP_BOOT_CACHE_VERIFY"] != "1" {
-            let alreadyVerified = await CoreAICacheLedger.shared.isVerifiedInCurrentProcess()
-            if cacheAudit.requiresRecompile || !alreadyVerified {
-                _ = try await Self.precompileAllCoreAIBundles(
-                    isStartupCheck: !cacheAudit.requiresRecompile,
-                    onProgress: { done, total, detail in
-                        onCacheStageProgress?(done, total, detail)
-                        onProgress(detail)
-                    },
-                    onRecompileNotice: onCacheRecompileNotice
+            let explicitAneShExpOn: Bool = {
+                if let i = procArgs.firstIndex(of: "-ane_shexp"), i + 1 < procArgs.count, let v = Int(procArgs[i + 1]) { return v != 0 }
+                if let e = getenv("Q4H_ANE_SHEXP"), let v = Int(String(cString: e)) { return v != 0 }
+                return false
+            }()
+            if explicitAneShExpOn {
+                throw NSError(
+                    domain: "Qwen4Hybrid",
+                    code: 92,
+                    userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids explicit -ane_shexp / Q4H_ANE_SHEXP"]
                 )
-                onCacheStageProgress?(0, 0, "")
-                try Task.checkCancellation()
+            }
+            if settings["Q4H_ANE_PF_SH"] == "1" || settings["Q4H_ANE_PF_SH"] == "2" {
+                throw NSError(
+                    domain: "Qwen4Hybrid",
+                    code: 93,
+                    userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids Q4H_ANE_PF_SH=\(settings["Q4H_ANE_PF_SH"] ?? "")"]
+                )
+            }
+            if let i = procArgs.firstIndex(of: "-pf_stream_0l"), i + 1 < procArgs.count, let v = Int(procArgs[i + 1]), v != 0 {
+                throw NSError(
+                    domain: "Qwen4Hybrid",
+                    code: 94,
+                    userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids explicit -pf_stream_0l \(v)"]
+                )
+            }
+        } else {
+            // Hard pre-CoreAI safety guard (runs BEFORE q4h_init so incompatible bundles fail fast with ~0 RAM allocated):
+            // never feed iOS 27.2-compiled (MPSGraph 7.1+ / coreai-build-3605+) bundles into CoreAI on iOS 27.0 / 27.1.
+            if !ModelWeightsManager.isIOS27_2OrLater {
+                let incompatible = ModelWeightsManager.findIncompatible27_2Bundles()
+                if !incompatible.isEmpty {
+                    let sample = incompatible.first.map { "\($0.bundleName): \($0.detail)" } ?? "27.2+"
+                    _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+                    throw NSError(
+                        domain: "Qwen4Hybrid",
+                        code: 27,
+                        userInfo: [NSLocalizedDescriptionKey: "Incompatible iOS 27.2 CoreAI ANE bundle (\(sample)) on iOS \(ModelWeightsManager.detectedIOSVersion). CoreAI & Metal caches were purged — download the compatible '27.0' branch ANE bundles."]
+                    )
+                }
+            }
+
+            // Proactive versioned CoreAI cache audit + startup pre-verification/pre-compilation of ALL installed ANE
+            // bundles (decode + shared expert + all 10 long-context prefill chunks) BEFORE q4h_init allocates Metal/SLRU RAM.
+            // This guarantees any OS/app update or iOS cache eviction is detected and recompiled at launch ("on login"),
+            // never mid-inference on the first 2K/4K prefill!
+            let cacheAudit = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(
+                docs: docs,
+                deviceArch: AIModel.deviceArchitectureName
+            )
+            if cacheAudit.requiresRecompile, let reason = cacheAudit.reason {
+                let compileHint = ModelWeightsManager.usesShExpOnlyAne
+                    ? "Compiling CoreAI ANE cache now (~10–25s). Future launches load from cache in <1s."
+                    : "Compiling all decode, shared-expert, and prefill CoreAI ANE bundles now at startup so first prefill runs at full speed."
+                let notice = "\(reason). \(cacheAudit.purgedOldCache ? "Old ANE cache was automatically removed. " : "")\(compileHint)"
+                print("[CoreAICache] RECOMPILE REQUIRED: \(notice)")
+                fflush(stdout)
+                onCacheRecompileNotice?(notice)
+                onProgress("CoreAI recompile required: \(reason)...")
+            }
+
+            // Zero-ANE machines (M3, M5 Max / Ultra) have no LLM bundles, but the optional Vision Adapter still runs on
+            // the ANE: verify / compile it at startup too, or its first image pays the compile.
+            if (!ModelWeightsManager.usesZeroAne || ModelWeightsManager.hasVisionAdapter()) && settings["Q4H_SKIP_BOOT_CACHE_VERIFY"] != "1" {
+                let alreadyVerified = await CoreAICacheLedger.shared.isVerifiedInCurrentProcess()
+                if cacheAudit.requiresRecompile || !alreadyVerified {
+                    _ = try await Self.precompileAllCoreAIBundles(
+                        isStartupCheck: !cacheAudit.requiresRecompile,
+                        onProgress: { done, total, detail in
+                            onCacheStageProgress?(done, total, detail)
+                            onProgress(detail)
+                        },
+                        onRecompileNotice: onCacheRecompileNotice
+                    )
+                    onCacheStageProgress?(0, 0, "")
+                    try Task.checkCancellation()
+                }
             }
         }
 
@@ -1864,6 +1919,10 @@ actor Qwen4HybridSession {
 
         let chunks: [AIModel]
         let ls: [LayerSlot?]
+        if noCacheMutations {
+            chunks = []
+            ls = [LayerSlot?](repeating: nil, count: 40)
+        } else {
         do {
             (chunks, ls) = try await Self.loadBundlesAndVerify(aneDir: aneDir, chunkIndices: chunkIndices, aneMask: mask, dev: dev, eng: e, onProgress: onProgress)
         } catch let firstError {
@@ -1900,6 +1959,7 @@ actor Qwen4HybridSession {
             }
             (chunks, ls) = loaded!
         }
+        }
 
         if Task.isCancelled {
             q4h_free(e)
@@ -1919,6 +1979,7 @@ actor Qwen4HybridSession {
             return "off"
         }()
         let wantAneShExp: Bool = {
+            if noCacheMutations { return false }
             if let i = shArgs.firstIndex(of: "-ane_shexp"), i + 1 < shArgs.count, let v = Int(shArgs[i + 1]) { return v != 0 }
             if let e = getenv("Q4H_ANE_SHEXP"), let v = Int(String(cString: e)) { return v != 0 }
             if adaptiveModeRaw != "off" { return true }
@@ -2003,7 +2064,7 @@ actor Qwen4HybridSession {
         var pfRunner: AneShExpRunner?
         let longDuo = q4h_m4_duo_long_active(e)
         let sharedMode = settings["Q4H_ANE_PF_SH"] ?? (longDuo ? "1" : "0")
-        if (duo || settings["Q4H_ANE_PF_SH"] != nil) && (sharedMode == "1" || sharedMode == "2") {
+        if !noCacheMutations && (duo || settings["Q4H_ANE_PF_SH"] != nil) && (sharedMode == "1" || sharedMode == "2") {
             let block = settings["Q4H_ANE_PF_SH_BLOCK"] ?? (longDuo ? "3072" : "512")
             let rows = block == "3072" ? 3072 : 512
             let url = ModelWeightsManager.resolveBundleURL(in: shDir, stem: "shexp_all40_p\(rows)")
@@ -2104,6 +2165,10 @@ actor Qwen4HybridSession {
     func resetConversation() {
         persistAnchorCheckpointBeforeEvict()
         pos = 0
+        chainedPendingPos = -1
+        chainedPendingForTok = -1
+        chainedPendingDrafts.removeAll(keepingCapacity: true)
+        chainedPendingMargins.removeAll(keepingCapacity: true)
         cachedServerTokens.removeAll(keepingCapacity: true)
         cachedServerVisionSig = 0
         cachedServerPromptTokens.removeAll(keepingCapacity: true)
@@ -2225,6 +2290,7 @@ actor Qwen4HybridSession {
     }
 
     func savePrefixState(to path: String, prefixHash: UInt64) -> Bool {
+        if CoreAICacheGuard.noCacheMutations { return false }
         guard pos > 0 else { return false }
         let aneBlob = packAneGdnStateBlob()
         return aneBlob.withUnsafeBytes { raw in
@@ -2255,19 +2321,24 @@ actor Qwen4HybridSession {
     /// is loaded into live GDN+QSA+PLE state — restoring from NVMe `.q4state` in ~15 ms on cache hit,
     /// or prefilling once and atomically saving `.q4state` on cache miss.
     func prepareStaticPrefix(_ prefixText: String, cacheKey: String) async throws -> (cached: Bool, tokens: Int, ms: Double) {
+        let noCacheMut = CoreAICacheGuard.noCacheMutations
         let fm = FileManager.default
         let docs = ModelWeightsManager.documentsDir
         let dir = docs.appendingPathComponent("q4_prefix_cache")
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !noCacheMut {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
 
         let i8Key = ProcessInfo.processInfo.environment["Q4H_I8_PREFILL"] ?? "def"
         let hash = Self.fnv1a64("v4|\(aneLayerMask)|\(kvCacheFormat.rawValue)|i8=\(i8Key)|\(cacheKey)|\(prefixText)")
         let fileURL = dir.appendingPathComponent(String(format: "prefix_%016llx.q4state", hash))
 
-        let loaded = loadPrefixState(from: fileURL.path, expectedHash: hash)
-        if loaded.ok {
-            print(String(format: "[Q4PrefixCache] HIT %@ (pos=%d tok in %.1f ms)", fileURL.lastPathComponent, loaded.restoredPos, loaded.loadMs))
-            return (true, loaded.restoredPos, loaded.loadMs)
+        if !noCacheMut {
+            let loaded = loadPrefixState(from: fileURL.path, expectedHash: hash)
+            if loaded.ok {
+                print(String(format: "[Q4PrefixCache] HIT %@ (pos=%d tok in %.1f ms)", fileURL.lastPathComponent, loaded.restoredPos, loaded.loadMs))
+                return (true, loaded.restoredPos, loaded.loadMs)
+            }
         }
 
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -2275,11 +2346,11 @@ actor Qwen4HybridSession {
         let ptoks = tokenize(prefixText)
         guard !ptoks.isEmpty else { return (false, 0, 0) }
         _ = try await prefillTokens(ptoks, enableMtp: true)
-        let saved = savePrefixState(to: fileURL.path, prefixHash: hash)
+        let saved = noCacheMut ? false : savePrefixState(to: fileURL.path, prefixHash: hash)
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3
         print(String(format: "[Q4PrefixCache] MISS %@ (prefilled %d tok in %.1f ms, saved=%d)", fileURL.lastPathComponent, pos, ms, saved ? 1 : 0))
 
-        if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {
+        if !noCacheMut, let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {
             let states = files.filter { $0.pathExtension == "q4state" }
             if states.count > 4 {
                 let sorted = states.sorted {
@@ -2659,6 +2730,13 @@ actor Qwen4HybridSession {
     private static let streamCompileGate = StreamChunkCompileGate()
 
     private static func loadStreamPrefillChunk(aneDir: URL, chunkId: Int, needT6: Bool, pfStep: Int, onRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws -> StreamPrefillChunk {
+        if CoreAICacheGuard.noCacheMutations {
+            throw NSError(
+                domain: "Qwen4Hybrid",
+                code: 94,
+                userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids streamed CoreAI ANE chunk loading"]
+            )
+        }
         try Task.checkCancellation()
         await streamCompileGate.acquire()
         defer { Task { await streamCompileGate.release() } }
@@ -3216,6 +3294,22 @@ actor Qwen4HybridSession {
         tokens.withUnsafeBufferPointer { tp in
             q4h_m4_hybrid_trunk_begin(eng, tp.baseAddress!, Int32(T), useSeqPf)
         }
+        // Fast path for pure-GPU resident decode (aneLayerMask == 0, T <= 128):
+        // avoids per-cycle ProcessInfo.arguments, HardwareProfile.current(), and mach host_statistics64 inside the GPU handoff!
+        if aneLayerMask == 0 && !useSeqPf && T <= 128 && shouldStop == nil && onLayerProgress == nil && computeLogits && allLogits {
+            let tg0 = CFAbsoluteTimeGetCurrent()
+            q4h_m4_hybrid_run_gpu_layers(eng, 0, 40, Int32(T), Int32(pos), saveGdnRb, false, false)
+            msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tg0) * 1e3
+            var outIds = [Int32](repeating: 0, count: T)
+            let tH0 = CFAbsoluteTimeGetCurrent()
+            outIds.withUnsafeMutableBufferPointer { ob in
+                q4h_m4_hybrid_trunk_finish(eng, Int32(T), true, false, saveForMtp, ob.baseAddress!, nil, nil)
+            }
+            msAneHead += (CFAbsoluteTimeGetCurrent() - tH0) * 1e3
+            // Zero ANE layers can still run the shared expert on the ANE: report its failure as the normal path does.
+            try aneShExpRunner?.checkCompletion()
+            return outIds
+        }
         if T <= 6, let b6 = s6, let bCos = b6.cos, let bSin = b6.sin {
             q4h_fill_mrope_fp16(eng, Int32(pos), Int32(T), bCos.baseAddress, bSin.baseAddress)
         }
@@ -3238,6 +3332,7 @@ actor Qwen4HybridSession {
         let pfStreamOn = (pfArgInt("-pf_stream_gdn30", 1) != 0)
         let hwPfProfile = HardwareProfile.current()
         let allowZeroLayerStream: Bool = {
+            if CoreAICacheGuard.noCacheMutations { return false }
             if let i = pfArgs.firstIndex(of: "-pf_stream_0l"), i + 1 < pfArgs.count, let v = Int(pfArgs[i + 1]) {
                 return v != 0
             }
@@ -3254,7 +3349,7 @@ actor Qwen4HybridSession {
         let availMemMB = hybridAvailMemMBPublic()
         let hasT6OnlyResident = layers.contains(where: { $0 != nil && !$0!.isQSA && $0!.fnGdnP128 == nil })
         let allowResidentStream = !useSeqPf && (aneLayerCount > 0 || allowZeroLayerStream)
-        let useStreamGdn30 = (useSeqPf || allowResidentStream) && T >= 1024 && pfUseZC && pfUseCross &&
+        let useStreamGdn30 = !CoreAICacheGuard.noCacheMutations && (useSeqPf || allowResidentStream) && T >= 1024 && pfUseZC && pfUseCross &&
             hasAll10AneChunks && (aneLayerCount > 0 || allowZeroLayerStream) && (aneLayerCount < 30 || hasT6OnlyResident) && pfStreamOn &&
             (availMemMB >= (hwPfProfile.physicalRamGB < 10.0 ? 600.0 : 1550.0))
         let streamPreloadAhead = (availMemMB >= 2200.0)
@@ -3766,6 +3861,10 @@ actor Qwen4HybridSession {
         shouldStop: (@Sendable () async -> Bool)? = nil,
         onProgress: (@Sendable (PrefillProgress) -> Void)? = nil
     ) async throws -> Int32 {
+        chainedPendingPos = -1
+        chainedPendingForTok = -1
+        chainedPendingDrafts.removeAll(keepingCapacity: true)
+        chainedPendingMargins.removeAll(keepingCapacity: true)
         useRetrievalDrafts = false
         let maxAvail = max(0, ctxLimit - pos - 32)
         guard maxAvail > 0 else { return -1 }
@@ -3908,9 +4007,44 @@ actor Qwen4HybridSession {
     //   3. Zero-rollback exact GDN commit for BOTH ANE GDN layers AND GPU GDN + GPU PLE!
     //   4. 1-CB GPU blk.40 KV catchup!
     private static let draftLog = ProcessInfo.processInfo.environment["Q4H_DRAFT_LOG"] != nil
+    private var chainedPendingForTok: Int32 = -1
+    private var chainedPendingPos: Int = -1
+    private var chainedPendingDrafts: [Int32] = []
+    private var chainedPendingMargins: [Float] = []
     private static let isResidentM6: Bool = {
         let hw = HardwareProfile.current()
         return hw.family == .m6 && hw.ramBudget.supportsHardwiredResident
+    }()
+    private static let isResidentM1: Bool = {
+        let hw = HardwareProfile.current()
+        return hw.family == .m1 && hw.ramBudget.supportsHardwiredResident
+    }()
+    private static let isResidentUltraNAX: Bool = {
+        let hw = HardwareProfile.current()
+        guard hw.hasMetalNax && hw.ramBudget.supportsHardwiredResident else { return false }
+        let gpuName = MTLCreateSystemDefaultDevice()?.name ?? ""
+        return gpuName.localizedCaseInsensitiveContains("Ultra")
+    }()
+    private static let cachedMinMargin: Float = {
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of: "-mtp_margin"),
+           i + 1 < args.count,
+           let v = Float(args[i + 1]) { return v }
+        if isResidentM6 { return 1.4 } // M6 resident: -3% ms/token against 0.6 / 1.4 (m6_opt/draft_policy.py)
+        if isResidentUltraNAX { return 1.4 } // M5 Ultra resident: won 5/5 prompts (+1.3..1.9% c11/prose/story, +0.6% tetris, #24)
+        if isResidentM1 { return 1.2 } // M1 Max resident: steep +3.3 ms/row MoE verify favors tighter stop on c11/prose
+        return 0.6 // Lossless confidence-gated MTP early exit (beats llama.cpp Phase 16 C11 52.36 tok/s!)
+    }()
+    private static let cachedHiMargin: Float = {
+        let args = ProcessInfo.processInfo.arguments
+        let lo = cachedMinMargin
+        if let i = args.firstIndex(of: "-mtp_margin_hi"),
+           i + 1 < args.count,
+           let v = Float(args[i + 1]) { return v }
+        if isResidentM6 { return max(lo, 3.0) }
+        if isResidentUltraNAX { return max(lo, 2.8) }
+        if isResidentM1 { return max(lo, 2.8) }
+        return max(lo, 1.4) // Escalated confidence gate for d3/d4: keeps 5.06 t/c on Tetris while boosting C11 (54.1 t/s) & Prose (42.6 t/s)!
     }()
     func decodeCycleMtp5(lastTok: Int32, remaining: Int, maxDrafts: Int = 5) async throws -> [Int32] {
         guard pos < ctxLimit, remaining > 0 else { return [] }
@@ -3927,20 +4061,8 @@ actor Qwen4HybridSession {
         let capDrafts = budget.limit
 
         let pos0 = pos
-        let minMargin: Float = {
-            if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-mtp_margin"),
-               i + 1 < ProcessInfo.processInfo.arguments.count,
-               let v = Float(ProcessInfo.processInfo.arguments[i + 1]) { return v }
-            if Self.isResidentM6 { return 1.4 } // M6 resident: -3% ms/token against 0.6 / 1.4 (m6_opt/draft_policy.py)
-            return 0.6 // Lossless confidence-gated MTP early exit (beats llama.cpp Phase 16 C11 52.36 tok/s!)
-        }()
-        let hiMargin: Float = {
-            if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-mtp_margin_hi"),
-               i + 1 < ProcessInfo.processInfo.arguments.count,
-               let v = Float(ProcessInfo.processInfo.arguments[i + 1]) { return v }
-            if Self.isResidentM6 { return max(minMargin, 3.0) }
-            return max(minMargin, 1.4) // Escalated confidence gate for d3/d4: keeps 5.06 t/c on Tetris while boosting C11 (54.1 t/s) & Prose (42.6 t/s)!
-        }()
+        let minMargin = Self.cachedMinMargin
+        let hiMargin = Self.cachedHiMargin
 
         let tm0 = CFAbsoluteTimeGetCurrent()
         var verifyBatch = [lastTok]
@@ -3951,7 +4073,31 @@ actor Qwen4HybridSession {
         var prevMargin = Float.infinity
         var batchedDone = false
         var logMargins: [Float] = []   // Q4H_DRAFT_LOG: margins of every draft and the accepted count, for tuning the stop rule
-        if aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 {
+        if aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 &&
+           chainedPendingPos == pos0 && chainedPendingForTok == lastTok {
+            // Consume drafts already computed on GPU at the end of the previous cycle's chained step!
+            let got = min(chainedPendingDrafts.count, capDrafts)
+            batchedDone = true
+            for k in 0..<got {
+                let mThresh = (k >= 3) ? hiMargin : minMargin
+                if mThresh > 0.0 && prevMargin < mThresh {
+                    guard allowFinish, budget.canFinish(step: k, drafted: mtpDraftedTotal,
+                                                        accepted: mtpAcceptedTotal) else { break }
+                    finishStep = k
+                }
+                ranDraft = true
+                let dk = chainedPendingDrafts[k]
+                if q4h_is_eog(eng, dk) { break }
+                verifyBatch.append(dk)
+                prevMargin = chainedPendingMargins[k]
+                if Self.draftLog { logMargins.append(prevMargin) }
+            }
+            chainedPendingPos = -1
+            chainedPendingForTok = -1
+            chainedPendingDrafts.removeAll(keepingCapacity: true)
+            chainedPendingMargins.removeAll(keepingCapacity: true)
+        } else if aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 {
+            chainedPendingPos = -1
             var bDrafts = [Int32](repeating: 0, count: capDrafts)
             var bMargins = [Float](repeating: 0, count: capDrafts)
             let got = Int(q4h_m4_hybrid_mtp_draft_batch(eng, lastTok, Int32(pos0), Int32(capDrafts),
@@ -4014,6 +4160,48 @@ actor Qwen4HybridSession {
         }
         msMtpTotal += (CFAbsoluteTimeGetCurrent() - tm0) * 1e3
         let nDrafts = verifyBatch.count - 1
+
+        // GPU-chained Verify -> Accept/Reject -> Rollback || Catchup -> Next Cycle's Draft (zero Handoff #1 CPU sync!)
+        if aneLayerMask == 0 && lookupMin == 0 && !allowFinish && ranDraft && !Self.draftLog && maxDrafts >= 2 {
+            let nextDraftCap = min(maxDrafts, 8)
+            var nAccOut: Int32 = 0
+            var tgtOut = [Int32](repeating: 0, count: verifyBatch.count)
+            var nextDrafts = [Int32](repeating: 0, count: nextDraftCap)
+            var nextMargins = [Float](repeating: 0, count: nextDraftCap)
+            let tc0 = CFAbsoluteTimeGetCurrent()
+            let gotNext = Int(verifyBatch.withUnsafeBufferPointer { vp in
+                q4h_m4_hybrid_decode_step_chained(
+                    eng, vp.baseAddress!, Int32(verifyBatch.count), Int32(pos0),
+                    Int32(remaining),
+                    Int32(nextDraftCap), minMargin, hiMargin,
+                    &nAccOut, &tgtOut, &nextDrafts, &nextMargins
+                )
+            })
+            if gotNext >= 0 {
+                let nAcc = Int(nAccOut)
+                for j in 0..<nAcc { mtpPosAcc[j] += 1 }
+                mtpCycles += 1
+                mtpDraftedTotal += nDrafts
+                mtpAcceptedTotal += nAcc
+                let nKeep = nAcc + 1
+                pos = pos0 + nKeep
+                msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tc0) * 1e3
+
+                let bonusTok = tgtOut[nAcc]
+                if gotNext > 0 {
+                    chainedPendingForTok = bonusTok
+                    chainedPendingPos = pos
+                    chainedPendingDrafts = Array(nextDrafts[0..<gotNext])
+                    chainedPendingMargins = Array(nextMargins[0..<gotNext])
+                }
+                var emitted: [Int32] = []
+                emitted.reserveCapacity(nKeep)
+                for j in 0..<nAcc { emitted.append(verifyBatch[j + 1]) }
+                emitted.append(bonusTok)
+                return emitted
+            }
+        }
+
         let tgtPreds = try await forwardTrunkHybrid(
             tokens: verifyBatch,
             computeLogits: true,
@@ -5289,6 +5477,14 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let enableMtp   = (mtpMode > 0)
     let effAneL     = aneMaskOv?.nonzeroBitCount ?? aneLayers
 
+    if CoreAICacheGuard.noCacheMutations {
+        if args.contains("-purge_cache") || args.contains("-test_agent") {
+            emit("ERROR: -no_cache_mutations cannot be combined with -purge_cache or -test_agent")
+            fflush(stdout)
+            Darwin.exit(2)
+        }
+        emit("[NO_CACHE_MUTATIONS] enabled=1 legacy_rm=blocked cache_audit=blocked cache_purge=blocked ane_compile=blocked pf_stream_0l=blocked ledger_write=blocked debug_log_disk=blocked prefix_cache_write=blocked weights_dir_write=blocked vision_ane=blocked prefs_write=blocked")
+    }
     let hwBench = HardwareProfile.current()
     emit("=== Starting ANEMLL-FORGE Qwen4-35B-A3B Interleaved Hybrid Engine (\(effAneL)/40L CoreAI ANE \(aneQuant.uppercased()) Mode-\(hwBench.aneBondedMode) + \(40 - effAneL)/40L \(hwBench.gpuEngineLabel)) ===")
     emit(String(format: "OS: %@ | deviceArch=%@ | start fp=%.1f MB | avail=%.1f MB | thermal=%@ | ane_layers=%d(%@ mask=%@) pf_tile=%@ moe_cache=%d MiB max_ctx=%d think=%@ mtp=%d spin_us=%d poll_ns=%d head_nsg=%d head_nt=%d q8_nt=%d n_gen=%d runs=%d prompt=%@",
@@ -5753,9 +5949,13 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         }
     } catch {
         emit("ERROR in full hybrid engine: \(error)")
+        if CoreAICacheGuard.noCacheMutations {
+            fflush(stdout)
+            Darwin.exit(2)
+        }
     }
 
-    if args.contains("-purge_cache") {
+    if args.contains("-purge_cache") && !CoreAICacheGuard.noCacheMutations {
         emit("\n--- [CLEANUP] Purging AIModelCache ---")
         try? AIModelCache.default.deleteAll()
     }
