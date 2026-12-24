@@ -1033,6 +1033,7 @@ actor Qwen4HybridSession {
     private let visionImageCacheMax = 8
     private var prefixCheckpoints: [PrefixCheckpoint] = []
     private let prefixCheckpointMaxCount = 8
+    private let prefixCheckpointMaxTotalBytes: Int64 = 8 * 1024 * 1024 * 1024
     var contextTokens: Int { pos }
     var msAneGdn: Double = 0
     var msAneQsa: Double = 0
@@ -2395,6 +2396,35 @@ actor Qwen4HybridSession {
             }!.offset
             let gone = prefixCheckpoints.remove(at: oldest)
             try? FileManager.default.removeItem(atPath: gone.path)
+        }
+        pruneServerCheckpointDisk(keeping: path)
+    }
+
+    /// Bounds the on-disk checkpoint pool (`q4_prefix_cache/srv`) by total size: files written by
+    /// earlier sessions are not in `prefixCheckpoints`, so old ones are removed oldest-first when
+    /// the directory exceeds `prefixCheckpointMaxTotalBytes` (a filled 128K checkpoint is ~1.4 GiB).
+    private func pruneServerCheckpointDisk(keeping: String) {
+        let dir = serverCheckpointDir()
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else { return }
+        let live = Set(prefixCheckpoints.map { $0.path }).union([keeping])
+        var entries: [(url: URL, size: Int64, date: Date)] = files
+            .filter { $0.pathExtension == "q4state" }
+            .compactMap { url in
+                guard let v = try? url.resourceValues(forKeys: keys) else { return nil }
+                return (url, Int64(v.fileSize ?? 0), v.contentModificationDate ?? .distantPast)
+            }
+        var total = entries.reduce(Int64(0)) { $0 + $1.size }
+        guard total > prefixCheckpointMaxTotalBytes else { return }
+        entries.sort { $0.date < $1.date }
+        for e in entries {
+            if total <= prefixCheckpointMaxTotalBytes { break }
+            if live.contains(e.url.path) { continue }
+            do {
+                try FileManager.default.removeItem(at: e.url)
+                total -= e.size
+            } catch {}
         }
     }
 
