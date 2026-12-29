@@ -16,22 +16,22 @@ final class AnemllForgeMacAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
-        let guiRequested = env["ANEMLL_GUI"] == "1"
-        if guiRequested {
-            // ANEMLL_GUI=1: janela normal e ícone no Dock, mesmo em Server Mode.
-            NSApp.setActivationPolicy(.regular)
-        } else if env["ANEMLL_SERVER_MODE"] == "1" {
-            // Started by start-anemll.sh: no Dock icon, no visible window.
-            // The SwiftUI .onAppear still runs first and boots the HTTP server;
-            // hide only after that window has had time to appear.
+        let headlessServer = env["ANEMLL_SERVER_MODE"] == "1" && env["ANEMLL_GUI"] != "1"
+        if headlessServer {
+            // Headless Server Mode (launcher script): LSUIElement keeps the app an agent from
+            // launch (which is also what lets a direct-exec launch create the SwiftUI scene);
+            // hide the window once the HTTP server reports that it is listening.
             NSApp.setActivationPolicy(.accessory)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                NSApp.setActivationPolicy(.accessory)
-                for window in NSApp.windows {
-                    window.setFrame(NSRect(x: 32000, y: 32000, width: 1, height: 1), display: false)
-                    window.orderOut(nil)
-                }
-            }
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(serverDidStartListening),
+                name: .anemllServerListening,
+                object: nil
+            )
+        } else {
+            // Normal GUI launch and ANEMLL_GUI=1: promote the LSUIElement agent to a regular
+            // Dock/menu-bar app.
+            NSApp.setActivationPolicy(.regular)
         }
         let args = ProcessInfo.processInfo.arguments
         if args.contains("-hybrid_full") && args.contains("-autoexit") && !Self.cliBenchStarted {
@@ -45,6 +45,14 @@ final class AnemllForgeMacAppDelegate: NSObject, NSApplicationDelegate {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 exit(0)
             }
+        }
+    }
+
+    @objc private func serverDidStartListening() {
+        NSApp.setActivationPolicy(.accessory)
+        for window in NSApp.windows {
+            window.setFrame(NSRect(x: 32000, y: 32000, width: 1, height: 1), display: false)
+            window.orderOut(nil)
         }
     }
 
