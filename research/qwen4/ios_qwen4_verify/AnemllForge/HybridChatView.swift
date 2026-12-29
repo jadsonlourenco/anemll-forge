@@ -234,6 +234,11 @@ final class HybridChatViewModel: ObservableObject {
     @Published var aneArch: String = ""
     @Published var aneCalls: UInt64 = 0
     @Published var aneMsPerCyc: Double = 0.0
+    @Published var loadedExpertsMiB: Double = 0.0
+    @Published var loadedDenseMiB: Double = 0.0
+    @Published var loadedAllResident: Bool = false
+    @Published var loadedMmapDirect: Bool = false
+    @Published var loadedSlruTotalSlots: Int = 0
     @Published var coreAiCacheError: String? = nil
     @Published var folderAccessError: String? = nil
     @Published var coreAiRecompileNotice: String? = nil
@@ -1043,6 +1048,8 @@ final class HybridChatViewModel: ObservableObject {
                 )
                 if Task.isCancelled { return }
                 let tel = await sess.getAneTelemetry()
+                let memInfo = await sess.getModelMemInfo()
+                let slruInfo = await sess.getSlruFillInfo()
                 let cacheInfo = await CoreAICacheLedger.shared.currentStatus()
                 await MainActor.run {
                     guard let vm = box.vm, vm.isLoading, vm.bootGeneration == myGen else { return }
@@ -1062,6 +1069,11 @@ final class HybridChatViewModel: ObservableObject {
                     vm.aneShExpAdaptive = tel.shExpAdaptive
                     vm.aneArch = tel.arch
                     vm.aneCalls = tel.sessionCalls
+                    vm.loadedExpertsMiB = memInfo.expertsMiB
+                    vm.loadedDenseMiB = memInfo.denseMiB
+                    vm.loadedAllResident = memInfo.allResident
+                    vm.loadedMmapDirect = memInfo.mmapDirect
+                    vm.loadedSlruTotalSlots = slruInfo.total
                     vm.cacheSchemaVersion = cacheInfo.schema
                     vm.cacheOsVersion = cacheInfo.osVersion
                     vm.cacheEntryCount = cacheInfo.entryCount
@@ -1765,20 +1777,23 @@ final class HybridChatViewModel: ObservableObject {
                     let shReasonEnd = sess.liveShExpReasonLock.withLock { $0 }
                     turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) loopPer=\(res.loopStoppedPeriod) hitMax=\(hitMaxTokens) thinkCap=\(cappedThinkBudget) userStop=\(reply.stopped) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary) | shExp=\(shStateEnd.mode):\(shStateEnd.zone)[\(shReasonEnd)] | \(turnDiag)")
 
-                    // Harness-level max_tokens / thinking-budget recovery (zero system-prompt overhead):
-                    // 1) If cut off inside <think>, close </think> and run 1 seamless answer pass.
+                    // Harness-level max_tokens / thinking-budget / in-think loop recovery (zero system-prompt overhead):
+                    // 1) If cut off (or stuck in a repetition loop) inside <think>, close </think> and run 1 seamless answer pass.
                     // 2) If cut off mid-code-fence or mid-<tool_call> in Agent Mode with headroom, auto-continue once.
-                    if (hitMaxTokens || cappedThinkBudget) && calls.isEmpty {
+                    let loopStopped = res.loopStoppedPeriod > 0
+                    let cutInThink = roundExpectsThinking && !res.text.contains("</think>")
+                    if (hitMaxTokens || cappedThinkBudget || (loopStopped && cutInThink)) && calls.isEmpty {
                         let remHeadroom = max(0, maxCtx - posAfter)
-                        let cutInThink = roundExpectsThinking && !res.text.contains("</think>")
                         let fenceCount = res.text.components(separatedBy: "```").count - 1
-                        let cutMidArtifact = isAgent && ((fenceCount % 2 == 1) || (res.text.contains("<tool_call>") && !res.text.contains("</tool_call>")))
+                        let cutMidArtifact = isAgent && (hitMaxTokens || cappedThinkBudget) && ((fenceCount % 2 == 1) || (res.text.contains("<tool_call>") && !res.text.contains("</tool_call>")))
                         if cutInThink && autoContinueCount < 1 && remHeadroom >= 512 && (round + 1 < maxRounds) {
                             autoContinueCount += 1
                             continueInPlaceNextRound = true
+                            if loopStopped { endedOnLoopGuard = false }
                             // Cut inside a code block: close the block too, or the model resumes mid-code in the answer.
                             let thinkCloser = (fenceCount % 2 == 1) ? "\n```\n</think>\n" : "\n</think>\n"
-                            turnLog.append("  [auto-continue] closed </think> after \(cappedThinkBudget ? "thinkCap=\(thinkCharLimit)ch" : "maxOut=\(maxOut)") (rem=\(remHeadroom))")
+                            let reasonTag = loopStopped ? "loopPer=\(res.loopStoppedPeriod)" : (cappedThinkBudget ? "thinkCap=\(thinkCharLimit)ch" : "maxOut=\(maxOut)")
+                            turnLog.append("  [auto-continue] closed </think> after \(reasonTag) (rem=\(remHeadroom))")
                             await MainActor.run {
                                 guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
                                 let fl = reply.take(publishMetrics: true)
@@ -1788,7 +1803,7 @@ final class HybridChatViewModel: ObservableObject {
                                     vm.pendingStreamText = ""
                                 }
                                 vm.messages[assistantIdx].text.append(thinkCloser)
-                                vm.statusText = "Thinking cap reached — writing answer..."
+                                vm.statusText = loopStopped ? "Broke thinking loop — writing answer..." : "Thinking cap reached — writing answer..."
                             }
                             currentTurnPrompt = thinkCloser
                             continue
@@ -1802,7 +1817,7 @@ final class HybridChatViewModel: ObservableObject {
                             }
                             currentTurnPrompt = "<|im_end|>\n<|im_start|>user\nContinue seamlessly right where you left off without repeating earlier text.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
                             continue
-                        } else {
+                        } else if hitMaxTokens || cappedThinkBudget {
                             endedOnTokenLimit = true
                         }
                     }
@@ -6103,20 +6118,41 @@ private struct RamBudgetSheet: View {
                         Divider()
 
                         HStack {
-                            Text("MoE SLRU Cache")
+                            Text("MoE Experts")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Spacer()
-                            Text(String(format: "%.2f GB (%d MiB · ~%d/256 exp/L)", Double(previewCacheMiB) / 1024.0, previewCacheMiB, previewSlots))
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.cyan)
+                            if vm.isLoaded && vm.loadedExpertsMiB > 0 {
+                                if vm.loadedAllResident {
+                                    let modeTag = vm.loadedMmapDirect ? "Resident mmap" : "Resident RAM"
+                                    Text(String(format: "%.2f GiB · %@ (256/256 exp/L)", vm.loadedExpertsMiB / 1024.0, modeTag))
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.green)
+                                } else {
+                                    let avgExp = max(1, vm.loadedSlruTotalSlots / 40)
+                                    Text(String(format: "%.2f GiB SLRU · ~%d/256 exp/L (%.2f GiB model)", Double(previewCacheMiB) / 1024.0, avgExp, vm.loadedExpertsMiB / 1024.0))
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.orange)
+                                }
+                            } else {
+                                Text(String(format: "%.2f GB (%d MiB · ~%d/256 exp/L)", Double(previewCacheMiB) / 1024.0, previewCacheMiB, previewSlots))
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                            }
                         }
                         HStack {
-                            Text("CoreAI ANE + MTP + Lazy KV Base")
+                            Text(vm.isLoaded && vm.loadedDenseMiB > 0 ? "Dense + Base + KV (\(draftKvFormat.label))" : "CoreAI ANE + MTP + Lazy KV Base")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Spacer()
-                            Text(String(format: "~%.2f GB", HybridChatViewModel.baseEngineRamGB))
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(.gray)
+                            if vm.isLoaded && vm.loadedDenseMiB > 0 {
+                                let estBaseGiB = (vm.loadedDenseMiB + 1024.0 + Double(previewKvMiB)) / 1024.0
+                                Text(String(format: "~%.2f GiB (%.2f dense + %.2f KV)", estBaseGiB, vm.loadedDenseMiB / 1024.0, Double(previewKvMiB) / 1024.0))
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundColor(.gray)
+                            } else {
+                                Text(String(format: "~%.2f GB", HybridChatViewModel.baseEngineRamGB))
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundColor(.gray)
+                            }
                         }
                     }
                     .padding(.vertical, 2)
@@ -6750,6 +6786,25 @@ private struct ServerModeDashboardView: View {
                             }
                         }
                         .tint(.orange)
+
+                        #if os(macOS)   // not tested on iPhone yet
+                        Toggle(isOn: Binding(
+                            get: { server.samplingEnabled },
+                            set: { newVal in server.setSampling(newVal) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Follow Client Temperature")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundColor(.white)
+                                Text(server.samplingEnabled
+                                     ? "Requests that send a temperature get varied answers; others stay deterministic"
+                                     : "Off: always the most likely token, whatever temperature the client sends")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.gray)
+                            }
+                        }
+                        .tint(.blue)
+                        #endif
 
                         HStack(spacing: 8) {
                             Text("Port:")

@@ -388,6 +388,11 @@ void    q4h_m4_hybrid_sync_gdn_state(
     q4h_engine_t *eng, int il, bool ane_to_gpu, bool to_rd_ping,
     void *ane_conv_fp16, int conv_s1,
     void *ane_rec_fp16, int rec_s0, int rec_s1);
+// Sampling for every trunk token pick; temperature <= 0 restores greedy. Returns false if unavailable (then greedy).
+bool    q4h_m4_set_sampling(q4h_engine_t *eng, float temperature, float top_p, int top_k, uint64_t seed);
+// Position after the last row of the pass about to run. The noise is keyed by position, so every pass that picks tokens
+// must set it: layer 0 may run on the ANE, and a trimmed last layer sees fewer rows. The chained decode steps set it themselves.
+void    q4h_m4_sampling_position(q4h_engine_t *eng, int end_pos);
 void    q4h_m4_hybrid_trunk_finish(
     q4h_engine_t *eng, int T,
     bool need_logits, bool last_only, bool save_trunk_h,
@@ -508,6 +513,14 @@ void    q4h_get_preload_progress(int *out_done_layers, int *out_total_layers, do
 // Requests cooperative cancellation of an in-progress q4h_init / q4h_m4_init_hybrid_configured call.
 void    q4h_set_init_cancel(bool cancel);
 
+// Optional KV cache budget hint (MiB) set immediately before q4h_init so macOS resident/streaming
+// auto-sizing accounts for the selected context window and KV format (FP16 / K8 / KV8).
+void    q4h_set_init_kv_hint_mib(int kv_mib);
+
+// Query actual loaded model memory metrics (returns false if eng == NULL).
+bool    q4h_get_model_mem_info(const q4h_engine_t *eng, double *out_experts_mib, double *out_dense_mib,
+                               bool *out_all_resident, bool *out_mmap_direct);
+
 // Native Multimodal Vision Adapter support (Qwen4-35B-A3B ViT-27L + interleaved MRoPE [11, 11, 10]):
 // Register encoded visual token spans [token_start, token_start + token_count) before prefill so
 // embedding gather injects the CoreAI Vision embeddings directly into res_hc + MTP40 tok_emb_bf16
@@ -529,6 +542,18 @@ int     q4h_m4_hybrid_decode_step_chained(
     int32_t *out_tgt_preds,
     int32_t *out_drafts,
     float   *out_margins);
+
+// Drafts copied from repeated text (Q4H_CONTEXT_COPY=1).
+bool    q4h_m4_copy_enabled(void);
+int     q4h_m4_copy_propose(q4h_engine_t *eng, int32_t last_tok, int32_t head_tok, int max_drafts,
+                            int pos0, int32_t *out_drafts, bool *out_was_short);
+void    q4h_m4_copy_outcome(q4h_engine_t *eng, bool used_copy, bool was_short, int n_drafted, int n_accepted);
+void    q4h_m4_copy_print_stats(q4h_engine_t *eng);
+int     q4h_m4_hybrid_decode_step_copied(
+    q4h_engine_t *eng,
+    const int32_t *verify_toks, int T, int pos0, int max_keep, bool kv_has_pos0,
+    int32_t *out_n_acc,
+    int32_t *out_tgt_preds);
 
 #ifdef __cplusplus
 }
