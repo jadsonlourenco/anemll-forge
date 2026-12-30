@@ -30,8 +30,12 @@ final class AnemllForgeMacAppDelegate: NSObject, NSApplicationDelegate {
             )
         } else {
             // Normal GUI launch and ANEMLL_GUI=1: promote the LSUIElement agent to a regular
-            // Dock/menu-bar app.
+            // Dock/menu-bar app and bring it to the front once the run loop is up.
             NSApp.setActivationPolicy(.regular)
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows.first(where: { $0.isVisible })?.makeKeyAndOrderFront(nil)
+            }
         }
         let args = ProcessInfo.processInfo.arguments
         if args.contains("-hybrid_full") && args.contains("-autoexit") && !Self.cliBenchStarted {
