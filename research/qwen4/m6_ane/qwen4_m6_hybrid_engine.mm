@@ -3441,7 +3441,7 @@ q4h_engine_t *q4h_init(
             size_t safe_total = (memsize > os_headroom) ? (size_t)(memsize - os_headroom) : 0;
             if (rec_ws > metal_headroom) safe_total = std::min(safe_total, (size_t)(rec_ws - metal_headroom));
             const size_t non_slru = dense_bytes + fixed_base_bytes + kv_bytes;
-            if (safe_total > non_slru) {
+            if (safe_total > non_slru + metal_headroom) {
                 const int max_slru_mib = std::max(1280, (int)((safe_total - non_slru) / (1024ULL * 1024ULL)));
                 if (effective_cache_mib > max_slru_mib) {
                     printf("[ANEMLL-FORGE Qwen4 M6] Clamping streaming SLRU %d -> %d MiB (dense=%.1f MiB + kv=%zu MiB)\n",

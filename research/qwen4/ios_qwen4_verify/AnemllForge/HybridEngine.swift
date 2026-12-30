@@ -827,6 +827,7 @@ enum HybridKVCacheFormat: String, CaseIterable, Identifiable, Sendable {
     case fp16 = "fp16"
     case k8   = "k8"
     case kv8  = "kv8"
+    case phase3 = "phase3"
 
     var id: String { rawValue }
 
@@ -835,6 +836,7 @@ enum HybridKVCacheFormat: String, CaseIterable, Identifiable, Sendable {
         case .fp16: return "FP16"
         case .k8:   return "K8"
         case .kv8:  return "KV8"
+        case .phase3: return "PhaseQ3 (3-bit)"
         }
     }
 
@@ -843,6 +845,7 @@ enum HybridKVCacheFormat: String, CaseIterable, Identifiable, Sendable {
         case .fp16: return Q4H_KV_FP16
         case .k8:   return Q4H_KV_K8
         case .kv8:  return Q4H_KV_KV8
+        case .phase3: return Q4H_KV_PHASE3
         }
     }
 
@@ -852,6 +855,7 @@ enum HybridKVCacheFormat: String, CaseIterable, Identifiable, Sendable {
         case .fp16: return 22.0
         case .k8:   return 16.59
         case .kv8:  return 11.17
+        case .phase3: return 4.47
         }
     }
 }
@@ -1946,6 +1950,9 @@ actor Qwen4HybridSession {
         }
         let duo = (archLower.hasPrefix("h19") || archLower.hasPrefix("h18")) && useT6DecodeDir && hasP128Bundle &&
             (mask == 0x70007 || reducedT6) && settings["Q4H_DUO_AUTO"] != "0"
+        if kvCacheFormat == .phase3 {
+            setenv("Q4H_PHASE_VMEAN", docs.appendingPathComponent("phase_vmean.bin").path, 1)
+        }
         q4h_m4_set_kv_fmt(e, kvCacheFormat.cValue)
         guard q4h_m4_init_hybrid_configured(e, Int32(maxCtx), mask, duo, longPrefill.profile) else {
             q4h_free(e)
@@ -2140,6 +2147,7 @@ actor Qwen4HybridSession {
             switch q4h_m4_get_kv_fmt(e) {
             case Q4H_KV_K8:   return "k8"
             case Q4H_KV_KV8:  return "kv8"
+            case Q4H_KV_PHASE3: return "phase3"
             default:          return "fp16"
             }
         }()) ?? kvCacheFormat
@@ -2447,7 +2455,7 @@ actor Qwen4HybridSession {
     }
 
     private func serverCheckpointHash(_ tokens: [Int32], visionKey: String) -> UInt64 {
-        var h = Self.fnv1a64("srv-ckpt|v2|\(aneLayerMask)|\(tokens.count)|\(visionKey)")
+        var h = Self.fnv1a64("srv-ckpt|v2|\(kvCacheFormat.rawValue)|\(aneLayerMask)|\(tokens.count)|\(visionKey)")
         for t in tokens {
             var v = UInt32(bitPattern: t)
             for _ in 0..<4 {

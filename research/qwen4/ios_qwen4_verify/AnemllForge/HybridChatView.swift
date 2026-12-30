@@ -156,7 +156,7 @@ final class HybridChatViewModel: ObservableObject {
     nonisolated static func selectableContextOptions(for kv: HybridKVCacheFormat) -> [Int] {
         let hw = HardwareProfile.current()
         let options = hw.selectableContextOptions
-        if hw.physicalRamGB < 30.0 && kv != .kv8 {
+        if hw.physicalRamGB < 30.0 && kv != .kv8 && kv != .phase3 {
             return options.filter { $0 < 131072 }
         }
         return options

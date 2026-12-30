@@ -310,7 +310,8 @@ typedef enum {
 typedef enum {
     Q4H_KV_FP16 = 0,
     Q4H_KV_K8   = 2,
-    Q4H_KV_KV8  = 3
+    Q4H_KV_KV8  = 3,
+    Q4H_KV_PHASE3 = 4
 } q4h_kv_fmt_t;
 void         q4h_m4_set_kv_fmt(q4h_engine_t *eng, q4h_kv_fmt_t fmt);
 q4h_kv_fmt_t q4h_m4_get_kv_fmt(const q4h_engine_t *eng);

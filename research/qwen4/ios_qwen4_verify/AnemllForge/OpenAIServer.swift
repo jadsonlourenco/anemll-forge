@@ -1354,7 +1354,7 @@ final class AnemllServerController: ObservableObject {
                 "position": livePos,
                 "busy": snapshot.busy,
                 "kv_cache_dtype": kvFmtStr,
-                "kv_cache_formats": ["fp16", "k8", "kv8"],
+                "kv_cache_formats": ["fp16", "k8", "kv8", "phase3"],
                 "soc_generation": hw.archRaw,
                 "soc_class": hw.family.rawValue,
                 "ane_bonded_compile_mode": Int(hw.aneBondedMode) ?? 2,

@@ -6418,6 +6418,32 @@ kernel void qsa_gate_split_reduce(
     out[dst] = (acc / l) / (1.0f + exp(-gate[dst]));
 }
 
+// PhaseQ3 variant: leave the attention output un-gated; the un-rotate post-pass
+// applies the sigmoid gate after H64 and mu_V in the original (unrotated) domain.
+kernel void qsa_gate_split_reduce_phase3(
+        device const float4 *partial [[buffer(0)]],
+        device const float2 *ml      [[buffer(1)]],
+        device const float4 *gate    [[buffer(2)]],
+        device float4 *out           [[buffer(3)]],
+        constant uint &splits        [[buffer(4)]],
+        uint2 group                  [[threadgroup_position_in_grid]],
+        uint lane                    [[thread_index_in_threadgroup]]) {
+    const uint head = group.y * 16 + group.x;
+    const uint base = head * splits;
+    float m = -1e30f;
+    for (uint i = 0; i < splits; ++i) m = max(m, ml[base + i].x);
+    float l = 0.0f;
+    float4 acc = 0.0f;
+    for (uint i = 0; i < splits; ++i) {
+        float2 stats = ml[base + i];
+        float scale = exp(stats.x - m);
+        l += scale * stats.y;
+        acc += scale * partial[(base + i) * 64 + lane];
+    }
+    const uint dst = head * 64 + lane;
+    out[dst] = acc / l;
+}
+
 #ifdef Q4_HAS_TENSOR
 // GQA for 16 heads sharing two KV heads. The prefill grid covers entire
 // prefixes. Decode partitions each prefix on whole key tiles so the final
@@ -7043,6 +7069,67 @@ inline float qsa_tg_maxabs_256(float v, uint lid, threadgroup float *sh_sg) {
     return max(m0, m1);
 }
 
+// PhaseQ3 3-bit Lloyd-Max Gaussian codec (64-element blocks).
+constant float qsa_q3_levels[8] = {
+    -2.1519457f, -1.3439092f, -0.7560052f, -0.2450942f,
+     0.2450942f,  0.7560052f,  1.3439092f,  2.1519457f
+};
+constant float qsa_q3_bounds[7] = {
+    -1.7479274f, -1.0499572f, -0.5005497f, 0.0f,
+     0.5005497f,  1.0499572f,  1.7479274f
+};
+
+inline int qsa_q3_index(float z) {
+    if (z >= qsa_q3_bounds[3]) {
+        if (z >= qsa_q3_bounds[5]) return (z >= qsa_q3_bounds[6]) ? 7 : 6;
+        return (z >= qsa_q3_bounds[4]) ? 5 : 4;
+    }
+    if (z >= qsa_q3_bounds[1]) return (z >= qsa_q3_bounds[2]) ? 3 : 2;
+    if (z >= qsa_q3_bounds[0]) return 1;
+    return 0;
+}
+
+// Quantize one element of a 64-block; the 256-thread TG holds one 256-dim head.
+inline void qsa_q3_pack_block(
+        float x, device uint8_t *code_ptr, device half *scale_ptr,
+        threadgroup float *sh_s, threadgroup float *sh_xq, threadgroup float *sh_q2,
+        threadgroup uint8_t *sh_q, uint lid, uint block) {
+    const uint warp = lid >> 5;
+    const uint local = lid & 63u;
+    float s2 = simd_sum(x * x);
+    if ((lid & 31u) == 0u) sh_s[warp] = s2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sigma = sqrt((sh_s[block * 2] + sh_s[block * 2 + 1]) * (1.0f / 64.0f));
+    float inv_s = sigma > 1e-12f ? (1.0f / sigma) : 0.0f;
+    int qi = qsa_q3_index(x * inv_s);
+    float lv = qsa_q3_levels[qi];
+    float sxq = simd_sum(x * lv);
+    float sq2 = simd_sum(lv * lv);
+    if ((lid & 31u) == 0u) { sh_xq[warp] = sxq; sh_q2[warp] = sq2; }
+    sh_q[lid] = (uint8_t)qi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local == 0u) {
+        float tx = sh_xq[block * 2] + sh_xq[block * 2 + 1];
+        float tq = sh_q2[block * 2] + sh_q2[block * 2 + 1];
+        scale_ptr[0] = half(tq > 1e-12f ? (tx / tq) : 0.0f);
+    }
+    if (local < 16u) {
+        uint jb = block * 64u + local * 4u;
+        uint b = (sh_q[jb] & 3u)
+               | ((sh_q[jb + 1u] & 3u) << 2)
+               | ((sh_q[jb + 2u] & 3u) << 4)
+               | ((sh_q[jb + 3u] & 3u) << 6);
+        code_ptr[local] = (uint8_t)b;
+    } else if (local < 24u) {
+        uint jb = block * 64u + (local - 16u) * 8u;
+        uint b = 0u;
+        for (int k = 0; k < 8; ++k)
+            b |= (uint)((sh_q[jb + (uint)k] >> 2) & 1u) << k;
+        code_ptr[local] = (uint8_t)b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // Shared K RMSNorm + RoPE helper for compressed KV prep kernels.
 inline float qsa_norm_rope_k(
         float kv, device const float *kn_w, uint pos, uint lid,
@@ -7147,15 +7234,130 @@ kernel void qsa_prep_kv_kv8_kernel(
     k_cache[dst_off] = char(clamp(rint(out_k * inv_k), -127.0f, 127.0f));
 }
 
-// Helper to load 4 elements from BF16 (ushort4), FP16 (half4), or INT8 (char4) as float4.
+kernel void qsa_prep_kv_phase3_kernel(
+        device const float *k_in     [[buffer(0)]],
+        device const float *v_in     [[buffer(1)]],
+        device const float *kn_w     [[buffer(2)]],
+        device       uint8_t *k_codes [[buffer(3)]],
+        device       uint8_t *v_codes [[buffer(4)]],
+        constant     QsaFullArgs &a  [[buffer(5)]],
+        device       half  *k_scales [[buffer(6)]],
+        device       half  *v_scales [[buffer(7)]],
+        device const uint4 *pos3     [[buffer(8)]],
+        device const float *mu_v     [[buffer(9)]],
+        uint2 tgid                   [[threadgroup_position_in_grid]],
+        uint2 lid2                   [[thread_position_in_threadgroup]]) {
+    const uint lid = lid2.x, h = tgid.x, t = tgid.y, pos = a.pos_start + t;
+    if (h >= 2 || t >= a.T || pos >= a.max_ctx) return;
+    const size_t in_off = ((size_t)t * 2 + h) * 256 + lid;
+    const uint block = lid >> 6;
+    const uint blk_g = h * 4 + block;
+    const uint local = lid & 63u;
+    const uint base  = block * 64u;
+    device uint8_t *k_blk = k_codes + (size_t)pos * 192 + (size_t)blk_g * 24;
+    device uint8_t *v_blk = v_codes + (size_t)pos * 192 + (size_t)blk_g * 24;
+    device half *k_sc = k_scales + (size_t)pos * 8 + blk_g;
+    device half *v_sc = v_scales + (size_t)pos * 8 + blk_g;
+    threadgroup float sh_sg[8];
+    threadgroup float sh_rot[64];
+    threadgroup float sh_s[8];
+    threadgroup float sh_xq[8];
+    threadgroup float sh_q2[8];
+    threadgroup uint8_t sh_q[256];
+    threadgroup float sh_v[256];
+    threadgroup float sh_v2[256];
+
+    // V: subtract mu_V, then normalized H64 per 64-dim block (V stored rotated).
+    sh_v[lid] = v_in[in_off] - mu_v[h * 256 + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *cur = sh_v;
+    threadgroup float *nxt = sh_v2;
+    for (int st = 0; st < 6; ++st) {
+        uint s = 1u << st;
+        float own = cur[lid];
+        float partner = cur[base + (local ^ s)];
+        nxt[lid] = ((local & s) == 0u) ? (own + partner) : (partner - own);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float *tmp = cur; cur = nxt; nxt = tmp;
+    }
+    float vv = cur[lid] * 0.125f;
+    qsa_q3_pack_block(vv, v_blk, v_sc, sh_s, sh_xq, sh_q2, sh_q, lid, block);
+
+    // K: RMSNorm + RoPE (no rotation), then quantize.
+    float out_k = qsa_norm_rope_k(k_in[in_off], kn_w, pos, lid, pos3, sh_sg, sh_rot);
+    qsa_q3_pack_block(out_k, k_blk, k_sc, sh_s, sh_xq, sh_q2, sh_q, lid, block);
+}
+
+// Helper to load 4 elements from BF16 (ushort4), FP16 (half4), INT8 (char4) or PhaseQ3 as float4.
+inline float4 qsa_load_kv4_phase3(device const uint8_t *codes, device const half *scales, size_t off4) {
+    const size_t row = off4 >> 6;
+    const uint c4 = (uint)(off4 & 63u);
+    const uint pos = (uint)(row >> 1);
+    const uint h = (uint)(row & 1u);
+    const uint d0 = c4 * 4u;
+    const uint blk_g = h * 4u + (d0 >> 6);
+    const uint local = d0 & 63u;
+    const size_t blk_off = (size_t)pos * 192u + (size_t)blk_g * 24u;
+    const uint qlb = codes[blk_off + (local >> 2)];
+    const uint qhb = codes[blk_off + 16u + (local >> 3)];
+    const float d = float(scales[(size_t)pos * 8u + blk_g]);
+    const uint sh = local & 7u;
+    float4 out;
+    out.x = d * qsa_q3_levels[((qlb >> 0) & 3u) | (((qhb >> (sh + 0u)) & 1u) << 2)];
+    out.y = d * qsa_q3_levels[((qlb >> 2) & 3u) | (((qhb >> (sh + 1u)) & 1u) << 2)];
+    out.z = d * qsa_q3_levels[((qlb >> 4) & 3u) | (((qhb >> (sh + 2u)) & 1u) << 2)];
+    out.w = d * qsa_q3_levels[((qlb >> 6) & 3u) | (((qhb >> (sh + 3u)) & 1u) << 2)];
+    return out;
+}
+
 template <int Fmt>
-inline float4 qsa_load_kv4_f32(device const void *base, size_t off4) {
-    if constexpr (Fmt == 1) {
+inline float4 qsa_load_kv4_f32(device const void *base, device const void *scales, size_t off4) {
+    if constexpr (Fmt == 3) {
+        return qsa_load_kv4_phase3((device const uint8_t *)base, (device const half *)scales, off4);
+    } else if constexpr (Fmt == 1) {
         return qsa_bf16x4_to_f32(((device const ushort4 *)base)[off4]);
     } else if constexpr (Fmt == 2) {
         return float4(((device const char4 *)base)[off4]);
     } else {
         return float4(((device const half4 *)base)[off4]);
+    }
+}
+
+// Attention output post-pass for PhaseQ3: un-rotate (H64) each 256-dim head, add mu_V
+// back and apply the sigmoid output gate in the original (unrotated) domain.
+kernel void qsa_unrotate_out_phase3(
+        device       float *o    [[buffer(0)]],
+        device const float *mu_q [[buffer(1)]],
+        constant     uint  &T    [[buffer(2)]],
+        device const float *gate [[buffer(3)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint lid  [[thread_index_in_threadgroup]]) {
+    const uint t = tgid;
+    if (t >= T || lid >= 256u) return;
+    const uint block = lid >> 6;
+    const uint local = lid & 63u;
+    const uint base  = block * 64u;
+    threadgroup float sh_a[256];
+    threadgroup float sh_b[256];
+    for (uint qh = 0; qh < 16u; ++qh) {
+        const uint kvh = qh >> 3;
+        const size_t off = ((size_t)t * 16u + qh) * 256u + lid;
+        sh_a[lid] = o[off];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float *cur = sh_a;
+        threadgroup float *nxt = sh_b;
+        for (int st = 0; st < 6; ++st) {
+            uint s = 1u << st;
+            float own = cur[lid];
+            float partner = cur[base + (local ^ s)];
+            nxt[lid] = ((local & s) == 0u) ? (own + partner) : (partner - own);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup float *tmp = cur; cur = nxt; nxt = tmp;
+        }
+        float v = cur[lid] * 0.125f + mu_q[kvh * 256u + lid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        o[off] = v / (1.0f + exp(-gate[off]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -7190,8 +7392,8 @@ kernel void qsa_attend_gate_fmt(
     for (uint j = 0; j < seq_len; ++j) {
         const size_t row = (size_t)j * 2 + kvh;
         const size_t off4 = row * 64 + lane * 2;
-        float4 k0 = qsa_load_kv4_f32<KFmt>(k_cache, off4);
-        float4 k1 = qsa_load_kv4_f32<KFmt>(k_cache, off4 + 1);
+        float4 k0 = qsa_load_kv4_f32<KFmt>(k_cache, k_scales, off4);
+        float4 k1 = qsa_load_kv4_f32<KFmt>(k_cache, k_scales, off4 + 1);
         float ks = (KFmt == 2) ? k_scales[row] : 1.0f;
         float sc = simd_sum(dot(qr0, k0) + dot(qr1, k1)) * (scale * ks);
         float m_new = max(m_max, sc);
@@ -7199,8 +7401,8 @@ kernel void qsa_attend_gate_fmt(
         float w = exp(sc - m_new);
         l_sum = l_sum * exp_old + w;
         float vw = (VFmt == 2) ? (w * v_scales[row]) : w;
-        float4 v0 = qsa_load_kv4_f32<VFmt>(v_cache, off4);
-        float4 v1 = qsa_load_kv4_f32<VFmt>(v_cache, off4 + 1);
+        float4 v0 = qsa_load_kv4_f32<VFmt>(v_cache, v_scales, off4);
+        float4 v1 = qsa_load_kv4_f32<VFmt>(v_cache, v_scales, off4 + 1);
         acc0 = acc0 * exp_old + v0 * vw;
         acc1 = acc1 * exp_old + v1 * vw;
         m_max = m_new;
@@ -7209,8 +7411,13 @@ kernel void qsa_attend_gate_fmt(
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     device const float4 *g4 = (device const float4 *)(g_in + ((size_t)t * 16 + qh) * 256);
     device float4 *dst = (device float4 *)(o_out + ((size_t)t * 16 + qh) * 256);
-    dst[lane * 2 + 0] = (acc0 * inv_l) / (1.0f + exp(-g4[lane * 2 + 0]));
-    dst[lane * 2 + 1] = (acc1 * inv_l) / (1.0f + exp(-g4[lane * 2 + 1]));
+    if constexpr (KFmt == 3) {
+        dst[lane * 2 + 0] = acc0 * inv_l;
+        dst[lane * 2 + 1] = acc1 * inv_l;
+    } else {
+        dst[lane * 2 + 0] = (acc0 * inv_l) / (1.0f + exp(-g4[lane * 2 + 0]));
+        dst[lane * 2 + 1] = (acc1 * inv_l) / (1.0f + exp(-g4[lane * 2 + 1]));
+    }
 }
 
 template [[host_name("qsa_attend_gate_bf16")]] kernel void qsa_attend_gate_fmt<1, 1>(
@@ -7220,6 +7427,9 @@ template [[host_name("qsa_attend_gate_k8")]] kernel void qsa_attend_gate_fmt<2, 
     device const half *, device const void *, device const void *, device const float *,
     device float *, constant QsaFullArgs &, device const float *, device const float *, uint2, uint2);
 template [[host_name("qsa_attend_gate_kv8")]] kernel void qsa_attend_gate_fmt<2, 2>(
+    device const half *, device const void *, device const void *, device const float *,
+    device float *, constant QsaFullArgs &, device const float *, device const float *, uint2, uint2);
+template [[host_name("qsa_attend_gate_phase3")]] kernel void qsa_attend_gate_fmt<3, 3>(
     device const half *, device const void *, device const void *, device const float *,
     device float *, constant QsaFullArgs &, device const float *, device const float *, uint2, uint2);
 
@@ -7265,15 +7475,15 @@ kernel void qsa_gate_split_tile_fmt(
             if (Sparse) pos = 4 * blocks[pos / 4] + (pos & 3);
             size_t row = (size_t)pos * 2 + group.x;
             size_t off4 = row * 64 + lane * 2;
-            float4 k0 = qsa_load_kv4_f32<KFmt>(k, off4);
-            float4 k1 = qsa_load_kv4_f32<KFmt>(k, off4 + 1);
+            float4 k0 = qsa_load_kv4_f32<KFmt>(k, k_scales, off4);
+            float4 k1 = qsa_load_kv4_f32<KFmt>(k, k_scales, off4 + 1);
             if constexpr (KFmt == 2) ks4[i] = k_scales[row];
             if constexpr (VFmt == 2) vs4[i] = v_scales[row];
             #pragma unroll
             for (uint r = 0; r < R; ++r)
                 logits[r][i] = dot(q0[r], k0) + dot(q1[r], k1);
-            v0[i] = qsa_load_kv4_f32<VFmt>(v, off4);
-            v1[i] = qsa_load_kv4_f32<VFmt>(v, off4 + 1);
+            v0[i] = qsa_load_kv4_f32<VFmt>(v, v_scales, off4);
+            v1[i] = qsa_load_kv4_f32<VFmt>(v, v_scales, off4 + 1);
         }
         #pragma unroll
         for (uint r = 0; r < R; ++r) {
@@ -7334,6 +7544,15 @@ template [[host_name("qsa_gate_split_one_kv8")]] kernel void qsa_gate_split_tile
     device const half *, device const void *, device const void *, device float4 *,
     device float2 *, constant QsaFullArgs &, device const uint *, device const float *, device const float *, uint3, uint3, uint);
 template [[host_name("qsa_gate_split_indexed_kv8")]] kernel void qsa_gate_split_tile_fmt<1, true, 2, 2>(
+    device const half *, device const void *, device const void *, device float4 *,
+    device float2 *, constant QsaFullArgs &, device const uint *, device const float *, device const float *, uint3, uint3, uint);
+template [[host_name("qsa_gate_split_part_phase3")]] kernel void qsa_gate_split_tile_fmt<2, false, 3, 3>(
+    device const half *, device const void *, device const void *, device float4 *,
+    device float2 *, constant QsaFullArgs &, device const uint *, device const float *, device const float *, uint3, uint3, uint);
+template [[host_name("qsa_gate_split_one_phase3")]] kernel void qsa_gate_split_tile_fmt<1, false, 3, 3>(
+    device const half *, device const void *, device const void *, device float4 *,
+    device float2 *, constant QsaFullArgs &, device const uint *, device const float *, device const float *, uint3, uint3, uint);
+template [[host_name("qsa_gate_split_indexed_phase3")]] kernel void qsa_gate_split_tile_fmt<1, true, 3, 3>(
     device const half *, device const void *, device const void *, device float4 *,
     device float2 *, constant QsaFullArgs &, device const uint *, device const float *, device const float *, uint3, uint3, uint);
 
@@ -7412,7 +7631,7 @@ kernel void qsa_attend_prefill_fmt(
             int j    = j0 + kr;
             if (j < max_seq_len) {
                 size_t off4 = ((size_t)j * 2 + (size_t)kvh) * 64 + (size_t)kc4;
-                ((threadgroup half4 *)sh_kv)[idx4] = half4(qsa_load_kv4_f32<KFmt>(k_cache, off4));
+                ((threadgroup half4 *)sh_kv)[idx4] = half4(qsa_load_kv4_f32<KFmt>(k_cache, k_scales, off4));
             } else {
                 ((threadgroup half4 *)sh_kv)[idx4] = half4(0.0h);
             }
@@ -7467,7 +7686,7 @@ kernel void qsa_attend_prefill_fmt(
             if (j < max_seq_len) {
                 size_t row  = (size_t)j * 2 + (size_t)kvh;
                 size_t off4 = row * 64 + (size_t)vc4;
-                float4 vf = qsa_load_kv4_f32<VFmt>(v_cache, off4);
+                float4 vf = qsa_load_kv4_f32<VFmt>(v_cache, v_scales, off4);
                 if constexpr (VFmt == 2) vf *= v_scales[row];
                 ((threadgroup half4 *)sh_kv)[idx4] = half4(vf);
             } else {
@@ -7514,10 +7733,12 @@ kernel void qsa_attend_prefill_fmt(
                     int col0 = d_off + (int)idx[0];
                     size_t base = ((size_t)my_t * 16 + (size_t)qh) * 256;
                     float g0 = g_in[base + col0];
-                    o_out[base + col0] = (cO0[i] * inv_l[r]) / (1.0f + exp(-g0));
+                    if constexpr (KFmt == 3) o_out[base + col0] = cO0[i] * inv_l[r];
+                    else o_out[base + col0] = (cO0[i] * inv_l[r]) / (1.0f + exp(-g0));
                     int col1 = col0 + 64;
                     float g1 = g_in[base + col1];
-                    o_out[base + col1] = (cO1[i] * inv_l[r]) / (1.0f + exp(-g1));
+                    if constexpr (KFmt == 3) o_out[base + col1] = cO1[i] * inv_l[r];
+                    else o_out[base + col1] = (cO1[i] * inv_l[r]) / (1.0f + exp(-g1));
                 }
             }
         }
@@ -7573,7 +7794,7 @@ kernel void qsa_attend_prefill_fmt(
             int j    = j0 + kr;
             if (j < max_seq_len) {
                 size_t off4 = ((size_t)j * 2 + (size_t)kvh) * 64 + (size_t)kc4;
-                ((threadgroup half4 *)sh_kv)[idx4] = half4(qsa_load_kv4_f32<KFmt>(k_cache, off4));
+                ((threadgroup half4 *)sh_kv)[idx4] = half4(qsa_load_kv4_f32<KFmt>(k_cache, k_scales, off4));
             } else {
                 ((threadgroup half4 *)sh_kv)[idx4] = half4(0.0h);
             }
@@ -7630,7 +7851,7 @@ kernel void qsa_attend_prefill_fmt(
             if (j < max_seq_len) {
                 size_t row  = (size_t)j * 2 + (size_t)kvh;
                 size_t off4 = row * 64 + (size_t)vc4;
-                float4 vf = qsa_load_kv4_f32<VFmt>(v_cache, off4);
+                float4 vf = qsa_load_kv4_f32<VFmt>(v_cache, v_scales, off4);
                 if constexpr (VFmt == 2) vf *= v_scales[row];
                 ((threadgroup half4 *)sh_kv)[idx4] = half4(vf);
             } else {
@@ -7666,7 +7887,8 @@ kernel void qsa_attend_prefill_fmt(
             int c0 = d * 8 + (int)fn;
             float2 g2 = *(device const float2 *)(g_row + c0);
             float2 o2 = float2(mo[d].thread_elements()[0], mo[d].thread_elements()[1]) * inv_l;
-            *(device float2 *)(o_row + c0) = o2 / (1.0f + exp(-g2));
+            if constexpr (KFmt == 3) *(device float2 *)(o_row + c0) = o2;
+            else *(device float2 *)(o_row + c0) = o2 / (1.0f + exp(-g2));
         }
     }
 #endif
@@ -7681,6 +7903,10 @@ template [[host_name("qsa_attend_prefill_k8")]] kernel void qsa_attend_prefill_f
     device float *, constant QsaFullArgs &, device const float *, device const float *,
     threadgroup char *, uint3, ushort, ushort);
 template [[host_name("qsa_attend_prefill_kv8")]] kernel void qsa_attend_prefill_fmt<2, 2>(
+    device const half *, device const void *, device const void *, device const float *,
+    device float *, constant QsaFullArgs &, device const float *, device const float *,
+    threadgroup char *, uint3, ushort, ushort);
+template [[host_name("qsa_attend_prefill_phase3")]] kernel void qsa_attend_prefill_fmt<3, 3>(
     device const half *, device const void *, device const void *, device const float *,
     device float *, constant QsaFullArgs &, device const float *, device const float *,
     threadgroup char *, uint3, ushort, ushort);
@@ -7745,7 +7971,7 @@ kernel void qsa_attend_prefill_m3u_fmt(
             int j   = j0 + kr;
             if (j < max_seq_len) {
                 size_t off4 = ((size_t)j * 2 + (size_t)kvh) * 64 + (size_t)kc4;
-                ((threadgroup half4 *)sh_kv)[idx4] = half4(qsa_load_kv4_f32<KFmt>(k_cache, off4));
+                ((threadgroup half4 *)sh_kv)[idx4] = half4(qsa_load_kv4_f32<KFmt>(k_cache, k_scales, off4));
             } else {
                 ((threadgroup half4 *)sh_kv)[idx4] = half4(0.0h);
             }
@@ -7803,7 +8029,7 @@ kernel void qsa_attend_prefill_m3u_fmt(
             if (j < max_seq_len) {
                 size_t row  = (size_t)j * 2 + (size_t)kvh;
                 size_t off4 = row * 64 + (size_t)vc4;
-                float4 vf = qsa_load_kv4_f32<VFmt>(v_cache, off4);
+                float4 vf = qsa_load_kv4_f32<VFmt>(v_cache, v_scales, off4);
                 if constexpr (VFmt == 2) vf *= v_scales[row];
                 ((threadgroup half4 *)sh_kv)[idx4] = half4(vf);
             } else {
@@ -7837,7 +8063,8 @@ kernel void qsa_attend_prefill_m3u_fmt(
             int c0 = d * 8 + (int)fn;
             float2 g2 = *(device const float2 *)(g_row + c0);
             float2 o2 = float2(mo[d].thread_elements()[0], mo[d].thread_elements()[1]) * inv_l;
-            *(device float2 *)(o_row + c0) = o2 / (1.0f + exp(-g2));
+            if constexpr (KFmt == 3) *(device float2 *)(o_row + c0) = o2;
+            else *(device float2 *)(o_row + c0) = o2 / (1.0f + exp(-g2));
         }
     }
 }
@@ -7848,6 +8075,10 @@ kernel void qsa_attend_prefill_m3u_fmt<2, 0>(
     constant QsaFullArgs &, device const float *, device const float *, threadgroup char *, uint3, uint3, ushort, ushort);
 template [[host_name("qsa_attend_prefill_m3u_kv8")]]
 kernel void qsa_attend_prefill_m3u_fmt<2, 2>(
+    device const half *, device const void *, device const void *, device const float *, device float *,
+    constant QsaFullArgs &, device const float *, device const float *, threadgroup char *, uint3, uint3, ushort, ushort);
+template [[host_name("qsa_attend_prefill_m3u_phase3")]]
+kernel void qsa_attend_prefill_m3u_fmt<3, 3>(
     device const half *, device const void *, device const void *, device const float *, device float *,
     constant QsaFullArgs &, device const float *, device const float *, threadgroup char *, uint3, uint3, ushort, ushort);
 
@@ -9634,8 +9865,8 @@ kernel void qsa_attend_sparse_prefill_m3u_fmt(
                     const size_t row  = (size_t)j * 2 + (size_t)kvh;
                     const size_t off4 = row * 64 + (size_t)kc8 * 2;
                     const float ks = (KFmt == 2) ? k_scales[row] : 1.0f;
-                    dst4[0] = half4(qsa_load_kv4_f32<KFmt>(k_cache, off4) * ks);
-                    dst4[1] = half4(qsa_load_kv4_f32<KFmt>(k_cache, off4 + 1) * ks);
+                    dst4[0] = half4(qsa_load_kv4_f32<KFmt>(k_cache, k_scales, off4) * ks);
+                    dst4[1] = half4(qsa_load_kv4_f32<KFmt>(k_cache, k_scales, off4 + 1) * ks);
                 } else {
                     dst4[0] = half4(0.0h);
                     dst4[1] = half4(0.0h);
@@ -9697,8 +9928,8 @@ kernel void qsa_attend_sparse_prefill_m3u_fmt(
                     const size_t row  = (size_t)j * 2 + (size_t)kvh;
                     const size_t off4 = row * 64 + (size_t)kc8 * 2;
                     const float vs = (VFmt == 2) ? v_scales[row] : 1.0f;
-                    dst4[0] = half4(qsa_load_kv4_f32<VFmt>(v_cache, off4) * vs);
-                    dst4[1] = half4(qsa_load_kv4_f32<VFmt>(v_cache, off4 + 1) * vs);
+                    dst4[0] = half4(qsa_load_kv4_f32<VFmt>(v_cache, v_scales, off4) * vs);
+                    dst4[1] = half4(qsa_load_kv4_f32<VFmt>(v_cache, v_scales, off4 + 1) * vs);
                 } else {
                     dst4[0] = half4(0.0h);
                     dst4[1] = half4(0.0h);
@@ -9789,7 +10020,8 @@ kernel void qsa_attend_sparse_prefill_m3u_fmt(
                 int c0 = d * 8 + (int)fn;
                 float2 g2 = *(device const float2 *)(g_row + c0);
                 float2 o2 = float2(mo[t][d].thread_elements()[0], mo[t][d].thread_elements()[1]) * inv_l;
-                *(device float2 *)(o_row + c0) = o2 / (1.0f + fast::exp(-g2));
+                if constexpr (KFmt == 3) *(device float2 *)(o_row + c0) = o2;
+                else *(device float2 *)(o_row + c0) = o2 / (1.0f + fast::exp(-g2));
             }
         }
     }
@@ -9805,6 +10037,10 @@ kernel void qsa_attend_sparse_prefill_m3u_fmt<2, 0>(
     constant QsaFullArgs &, device const uint *, device const float *, device const float *, threadgroup char *, uint3, uint3, ushort, ushort);
 template [[host_name("qsa_attend_sparse_prefill_m3u_kv8")]]
 kernel void qsa_attend_sparse_prefill_m3u_fmt<2, 2>(
+    device half *, device const void *, device const void *, device const float *, device float *,
+    constant QsaFullArgs &, device const uint *, device const float *, device const float *, threadgroup char *, uint3, uint3, ushort, ushort);
+template [[host_name("qsa_attend_sparse_prefill_m3u_phase3")]]
+kernel void qsa_attend_sparse_prefill_m3u_fmt<3, 3>(
     device half *, device const void *, device const void *, device const float *, device float *,
     constant QsaFullArgs &, device const uint *, device const float *, device const float *, threadgroup char *, uint3, uint3, ushort, ushort);
 
@@ -10024,7 +10260,8 @@ kernel void qsa_attend_sparse_prefill_nax_fmt(
             if (tok >= active) continue;
             const float l = row_sum[m];
             const size_t at = ((size_t)(t0 + tok) * 16 + (size_t)(kvh * 8 + (m & 7))) * 256 + (size_t)d;
-            o_out[at] = (l > 0.0f ? r[i] / l : 0.0f) / (1.0f + fast::exp(-g_in[at]));
+            if constexpr (KFmt == 3) o_out[at] = (l > 0.0f ? r[i] / l : 0.0f);
+            else o_out[at] = (l > 0.0f ? r[i] / l : 0.0f) / (1.0f + fast::exp(-g_in[at]));
         }
     };
     if constexpr (I8) write_acc(running_c); else if constexpr (HYB) write_acc(running_y); else write_acc(running_h);
@@ -10079,12 +10316,12 @@ kernel void qsa_gate_split_indexed_batch_fmt(
             const uint pos = min(blk * 4u + i, my_pos);
             const size_t row = (size_t)pos * 2u + group.x;
             const size_t off = row * 64u + lane * 2u;
-            logits[i] = dot(q0, qsa_load_kv4_f32<KFmt>(k, off)) + dot(q1, qsa_load_kv4_f32<KFmt>(k, off + 1u));
+            logits[i] = dot(q0, qsa_load_kv4_f32<KFmt>(k, k_scales, off)) + dot(q1, qsa_load_kv4_f32<KFmt>(k, k_scales, off + 1u));
             if constexpr (KFmt == 2) ks[i] = k_scales[row];
             float vs = 1.0f;
             if constexpr (VFmt == 2) vs = v_scales[row];
-            v0[i] = qsa_load_kv4_f32<VFmt>(v, off) * vs;
-            v1[i] = qsa_load_kv4_f32<VFmt>(v, off + 1u) * vs;
+            v0[i] = qsa_load_kv4_f32<VFmt>(v, v_scales, off) * vs;
+            v1[i] = qsa_load_kv4_f32<VFmt>(v, v_scales, off + 1u) * vs;
         }
         float4 scores = simd_sum(logits) * ks * (1.0f / 16.0f);
         scores = select(float4(-1e30f), scores, j + uint4(0, 1, 2, 3) < end);
@@ -10110,6 +10347,9 @@ template [[host_name("qsa_gate_split_indexed_batch_k8")]] kernel void qsa_gate_s
     device const half *, device const void *, device const void *, device float4 *, device float2 *,
     constant QsaFullArgs &, device const uint *, device const float *, device const float *, uint3, uint3, uint);
 template [[host_name("qsa_gate_split_indexed_batch_kv8")]] kernel void qsa_gate_split_indexed_batch_fmt<2, 2>(
+    device const half *, device const void *, device const void *, device float4 *, device float2 *,
+    constant QsaFullArgs &, device const uint *, device const float *, device const float *, uint3, uint3, uint);
+template [[host_name("qsa_gate_split_indexed_batch_phase3")]] kernel void qsa_gate_split_indexed_batch_fmt<3, 3>(
     device const half *, device const void *, device const void *, device float4 *, device float2 *,
     constant QsaFullArgs &, device const uint *, device const float *, device const float *, uint3, uint3, uint);
 
@@ -13121,6 +13361,31 @@ kernel void exp_wide_qsa_split_reduce_kernel(
     }
     const uint dst = head * 64u + d4;
     out[dst] = (acc / l) / (1.0f + exp(-gate[dst]));
+}
+
+kernel void exp_wide_qsa_split_reduce_phase3(
+        device const float4 *partial [[buffer(0)]],
+        device const float2 *ml      [[buffer(1)]],
+        device const float4 *gate    [[buffer(2)]],
+        device       float4 *out     [[buffer(3)]],
+        constant     uint   &splits  [[buffer(4)]],
+        uint2  group [[threadgroup_position_in_grid]],
+        ushort lane  [[thread_index_in_threadgroup]]) {
+    const uint head = group.y * 16u + (group.x >> 1);
+    const uint d4   = (group.x & 1u) * 32u + (uint)lane;
+    const uint base = head * splits;
+    float m = -1e30f;
+    for (uint i = 0u; i < splits; ++i) m = max(m, ml[base + i].x);
+    float  l   = 0.0f;
+    float4 acc = 0.0f;
+    for (uint i = 0u; i < splits; ++i) {
+        const float2 stats = ml[base + i];
+        const float  scale = exp(stats.x - m);
+        l   += scale * stats.y;
+        acc += scale * partial[(base + i) * 64u + d4];
+    }
+    const uint dst = head * 64u + d4;
+    out[dst] = acc / l;
 }
 
 // 6d. Wide-spread ShExp SwiGLU (1-SG TGs -> 16*T TGs = 64..128 TGs @ T=4..8; 100% bit-exact!).

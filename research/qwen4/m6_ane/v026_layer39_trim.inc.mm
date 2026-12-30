@@ -104,6 +104,7 @@ static void m4_trim39_run(q4h_engine_t *eng, q4_m4_state *s, int T, int pos0, in
                 s->x_f16_ok = true;
             }
             m4_attend_qsa_cb(eng, s, cb, enc, q, tail);
+            m4_encode_qsa_unrotate_out(s, enc, q, (uint32_t)keep);
             m4_encode_dense_mm_cb(cb, enc, s, eng->dev, L.attn_output, s->buf_gdn_out, 0, s->buf_attn_out, 0, keep);
             if (s->m3u_mps_dense && !s->next_route.logits) {
                 m4_encode_hc_mix_cb(eng, s, cb, enc, 39, true, keep, 0, false, /*combine_single=*/true);
