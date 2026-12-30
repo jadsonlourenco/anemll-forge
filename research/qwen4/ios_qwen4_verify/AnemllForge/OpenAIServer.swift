@@ -184,6 +184,18 @@ enum OpenAIServerHelpers {
         return ""
     }
 
+    /// OpenAI `prediction` field (predicted outputs): bare string, `{"type":"content","content":...}`
+    /// with string or text-part array content, or a bare content-part array. Returns "" if absent/unknown.
+    static func extractPrediction(_ raw: Any?) -> String {
+        if let s = raw as? String { return s }
+        if let d = raw as? [String: Any] {
+            if let type = (d["type"] as? String)?.lowercased(), type != "content" { return "" }
+            return extractTextContent(d["content"])
+        }
+        if let arr = raw as? [[String: Any]] { return extractTextContent(arr) }
+        return ""
+    }
+
     /// Extracts base64 `data:image/...;base64,...` image payloads across OpenAI messages in order.
     static func extractImages(from messages: [[String: Any]]) -> [Data] {
         var images: [Data] = []
@@ -1442,6 +1454,17 @@ final class AnemllServerController: ObservableObject {
                 if let s = json["stop"] as? String { return [s] }
                 return []
             }()
+            // Burst speculative edit: client-supplied predicted assistant output. Greedy only (temperature 0);
+            // Q4H_BURST_EDIT=0 disables for A/B. Non-greedy requests ignore `prediction` (behaves as before).
+            let predictionText = OpenAIServerHelpers.extractPrediction(json["prediction"])
+            let burstGateOn: Bool = {
+                guard let e = ProcessInfo.processInfo.environment["Q4H_BURST_EDIT"] else { return true }
+                return e != "0"
+            }()
+            var predictionTokens: [Int32] = []
+            if burstGateOn && sampling.temperature <= 0 && !predictionText.isEmpty {
+                predictionTokens = await sess.tokenize(predictionText)
+            }
 
             let ctk = json["chat_template_kwargs"] as? [String: Any]
             let effortStr = (json["reasoning_effort"] as? String) ?? (ctk?["reasoning_effort"] as? String)
@@ -1660,6 +1683,7 @@ final class AnemllServerController: ObservableObject {
                         thinkingBudget: thinkBudget,
                         snapshotTrimSuffix: Qwen4Template.generationPrompt(effort: templateEffort),
                         sampling: sampling,
+                        predictionTokens: predictionTokens,
                         stablePrefixTokens: stablePrefixTokens,
                         shouldStop: { cancelToken.isCancelled },
                         onPrefillProgress: { progress, liveCtx in
@@ -1806,6 +1830,7 @@ final class AnemllServerController: ObservableObject {
                     thinkingBudget: thinkBudget,
                     snapshotTrimSuffix: Qwen4Template.generationPrompt(effort: templateEffort),
                     sampling: sampling,
+                    predictionTokens: predictionTokens,
                     stablePrefixTokens: stablePrefixTokens,
                     shouldStop: { cancelToken.isCancelled },
                     onPrefillProgress: { progress, liveCtx in
