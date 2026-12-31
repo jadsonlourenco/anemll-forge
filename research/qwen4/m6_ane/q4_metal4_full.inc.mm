@@ -1757,6 +1757,8 @@ struct M4Trim39 {
 // Mirrors Q4Sample in q4_dense_kernels.metal.
 struct Q4SampleHost { float inv_temp; float top_p; uint32_t top_k, seed_lo, seed_hi, pos, n; };
 
+struct M4QsaDumpCall { uint32_t q, T, pos, slot; };
+
 struct q4_m4_state {
     M4Trim39 trim39;
     M4ContextCopyProposer copy;          // Q4H_CONTEXT_COPY=1, see v026_context_copy.inc.mm
@@ -2328,6 +2330,12 @@ struct q4_m4_state {
     id<MTLBuffer>                buf_m3u_idx_blocks     = nil;
     id<MTLBuffer>                buf_m3u_dec_scores     = nil;
     id<MTLBuffer>                buf_m3u_dec_blocks     = nil;
+    // Stage-0 Thin-KV (Q4H_QSA_DUMP=<path|1>): shared ring of 64 sparse-decode block selections.
+    bool                         qsa_dump_on            = false;
+    FILE                        *qsa_dump_fp            = nullptr;
+    uint32_t                     qsa_dump_call          = 0;
+    std::vector<M4QsaDumpCall>   qsa_dump_pending;
+    id<MTLBuffer>                buf_qsa_dump           = nil;
     id<MTLResidencySet>          m3u_residency_set      = nil;
     id<MTLComputePipelineState>  pso_m3u_qsa_pre     = nil;   // FP16 KV prefill attention, 4 tokens/TG
     id<MTLComputePipelineState>  pso_m3u_gdn_prep    = nil;   // M3U in-place GDN Q/K L2-norm + beta/log_g
@@ -7369,6 +7377,17 @@ static inline void m4_encode_qsa_decode(
         const bool ok_idx = m4_m3u_append_qsa_index_cb(eng, s, nil, enc_ref, q, qa, false);
         if (ok_idx && (s->nax_qsa_sparse_mode & 2) && (qa.pos_start / 4u) > 512u && s->buf_m3u_dec_scores && s->buf_m3u_dec_blocks) {
             const auto &idx = s->m3u_qsa_idx[q];
+            const bool qsa_dump = s->qsa_dump_on && s->buf_qsa_dump;
+            uint32_t qsa_dump_slot = 0u;
+            id<MTLBuffer> qsa_dump_blk_buf = s->buf_m3u_dec_blocks;
+            size_t qsa_dump_blk_off = 0;
+            if (qsa_dump) {
+                qsa_dump_slot = s->qsa_dump_call & 63u;
+                s->qsa_dump_call++;
+                s->qsa_dump_pending.push_back({(uint32_t)q, qa.T, qa.pos_start, qsa_dump_slot});
+                qsa_dump_blk_buf = s->buf_qsa_dump;
+                qsa_dump_blk_off = (size_t)qsa_dump_slot * 8u * 513u * sizeof(uint32_t);
+            }
             const size_t iq_f32_bytes = (size_t)qa.T * 512u * sizeof(float);
             const size_t iq_f16_bytes = (size_t)qa.T * 512u * sizeof(uint16_t);
             if (!s->buf_m3u_iq_f32 || s->buf_m3u_iq_f32.length < iq_f32_bytes)
@@ -7401,7 +7420,7 @@ static inline void m4_encode_qsa_decode(
 
                 [enc setComputePipelineState:s->pso_m3u_idx_sel_dec];
                 [enc setBuffer:s->buf_m3u_dec_scores offset:0 atIndex:0];
-                [enc setBuffer:s->buf_m3u_dec_blocks offset:0 atIndex:1];
+                [enc setBuffer:qsa_dump_blk_buf offset:qsa_dump_blk_off atIndex:1];
                 [enc setBytes:&ia length:sizeof(ia) atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(qa.T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 m4_conc_barrier(enc);
@@ -7414,7 +7433,7 @@ static inline void m4_encode_qsa_decode(
                 [enc setBuffer:eng->qsa_buf_splitk_o offset:0 atIndex:3];
                 [enc setBuffer:eng->qsa_buf_splitk_ml offset:0 atIndex:4];
                 [enc setBytes:&qa length:sizeof(qa) atIndex:5];
-                [enc setBuffer:s->buf_m3u_dec_blocks offset:0 atIndex:6];
+                [enc setBuffer:qsa_dump_blk_buf offset:qsa_dump_blk_off atIndex:6];
                 if (s->kv_fmt != Q4H_KV_FP16) {
                     [enc setBuffer:(s->qsa_ks[q] ?: s->buf_dummy_ane) offset:0 atIndex:7];
                     [enc setBuffer:(s->qsa_vs[q] ?: s->buf_dummy_ane) offset:0 atIndex:8];
@@ -9943,6 +9962,18 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
             }
             s->buf_m3u_dec_scores = [eng->dev newBufferWithLength:(size_t)8 * (size_t)(((s->max_ctx / 4) + 3u) & ~3u) * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
             s->buf_m3u_dec_blocks = [eng->dev newBufferWithLength:(size_t)8 * 513u * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+            if (const char *qdump = getenv("Q4H_QSA_DUMP"); qdump && *qdump) {
+                s->buf_qsa_dump = [eng->dev newBufferWithLength:64ULL * 8u * 513u * sizeof(uint32_t)
+                                                            options:MTLResourceStorageModeShared];
+                if (s->buf_qsa_dump) {
+                    const char *path = (strcmp(qdump, "1") == 0) ? "/tmp/q4h_qsa_blocks.bin" : qdump;
+                    s->qsa_dump_fp = fopen(path, "wb");
+                    s->qsa_dump_on = (s->qsa_dump_fp != nullptr);
+                    printf("[q4h_m4] QSA block dump %s -> %s (Stage-0 Thin-KV, 64-call ring)\n",
+                           s->qsa_dump_on ? "ON" : "FAILED(open)", path);
+                    fflush(stdout);
+                }
+            }
             if (all_ok && s->buf_m3u_dec_scores && s->buf_m3u_dec_blocks) {
                 s->m3u_qsa_sparse = true;
                 printf("[q4h_m4] %s QSA top-512 block-4 sparse attention on (10L, max_ctx=%d)\n", s->nax_qsa_sparse ? "NAX" : "M3 Ultra", s->max_ctx);
@@ -14724,6 +14755,8 @@ void q4h_m4_sampling_position(q4h_engine_t *eng, int end_pos) {
     if (auto *s = eng ? (q4_m4_state *)eng->m4_state : nullptr) s->smp_end = (uint32_t)end_pos;
 }
 
+static void m4_qsa_dump_flush(q4_m4_state *s);
+
 void q4h_m4_hybrid_trunk_finish(
         q4h_engine_t *eng, int T,
         bool need_logits, bool last_only, bool save_trunk_h,
@@ -14784,6 +14817,7 @@ void q4h_m4_hybrid_trunk_finish(
         }
         [enc endEncoding];
         q4h_commit_and_wait_fast(eng, cb, (T > M4_MAX_VERIFY_T) ? -2 : (need_logits ? 4500 : -1));
+        m4_qsa_dump_flush(s);
         for (auto &part : s->split_cbs) if (part.error) fprintf(stderr, "[q4h_m4] verify command buffer failed: %s\n", part.error.localizedDescription.UTF8String);
         s->split_cbs.clear(); m4_profile_verify_done(T);
         m4_collect_pending_gpu_times(s);
@@ -15283,6 +15317,21 @@ int q4h_m4_hybrid_mtp_draft_batch(
 //
 // skip_draft: the next cycle copies its drafts, so no drafts are computed (max_drafts = 0).
 // kv_has_pos0: the drafter's KV already holds pos0, which is so when the previous cycle ran the drafter.
+static void m4_qsa_dump_flush(q4_m4_state *s) {
+    if (!s->qsa_dump_on || !s->qsa_dump_fp || s->qsa_dump_pending.empty()) {
+        s->qsa_dump_pending.clear();
+        return;
+    }
+    const uint8_t *base = (const uint8_t *)s->buf_qsa_dump.contents;
+    const size_t slice = (size_t)8u * 513u * sizeof(uint32_t);
+    for (const auto &c : s->qsa_dump_pending) {
+        fwrite(&c, sizeof(c), 1, s->qsa_dump_fp);
+        fwrite(base + (size_t)c.slot * slice, sizeof(uint32_t), (size_t)c.T * 513u, s->qsa_dump_fp);
+    }
+    fflush(s->qsa_dump_fp);
+    s->qsa_dump_pending.clear();
+}
+
 static int m4_decode_step_chained_impl(
         q4h_engine_t *eng,
         const int32_t *verify_toks, int T, int pos0, int max_keep,
@@ -15784,6 +15833,7 @@ static int m4_decode_step_chained_impl(
         if (gate_bad > 0) {
             fprintf(stderr, "[q4h_m4] GPU chain disabled: %d dispatches not covered\n", gate_bad);
             [cb_verify waitUntilCompleted];
+            m4_qsa_dump_flush(s);
             s->split_cbs.clear();
             const int32_t *am = (const int32_t *)s->buf_am_out.contents;
             for (int i = 0; i < T; ++i) out_tgt_preds[i] = am[i];
@@ -15796,6 +15846,7 @@ static int m4_decode_step_chained_impl(
         if (cb_post) [cb_rb commit];   // otherwise the wait below commits it
         q4h_commit_and_wait_fast(eng, cb_post ?: cb_rb, 4500);
         if (cb_rb.status < MTLCommandBufferStatusCompleted) [cb_rb waitUntilCompleted];
+        m4_qsa_dump_flush(s);
         for (auto &part : s->split_cbs) if (part.error) fprintf(stderr, "[q4h_m4] verify command buffer failed: %s\n", part.error.localizedDescription.UTF8String);
         if (cb_verify.error) fprintf(stderr, "[q4h_m4] verify final CB failed: %s\n", cb_verify.error.localizedDescription.UTF8String);
         if (cb_accept.error) fprintf(stderr, "[q4h_m4] chained accept CB failed: %s\n", cb_accept.error.localizedDescription.UTF8String);
