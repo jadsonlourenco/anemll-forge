@@ -159,6 +159,10 @@ final class HybridChatViewModel: ObservableObject {
         if hw.physicalRamGB < 30.0 && kv != .kv8 && kv != .phase3 {
             return options.filter { $0 < 131072 }
         }
+        // Below 30 GB, 256K is only offered with phase3 (KV8 at 256K would need ~2.9 GiB KV).
+        if hw.physicalRamGB < 30.0 && kv == .kv8 {
+            return options.filter { $0 <= 131072 }
+        }
         return options
     }
 
