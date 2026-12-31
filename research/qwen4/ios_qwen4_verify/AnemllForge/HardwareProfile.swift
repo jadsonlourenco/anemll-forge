@@ -356,7 +356,7 @@ struct HardwareProfile: Sendable {
         var opts = [8192, 16384, 32768, 49152, 65536]
         if physGB >= 22.0 { opts.append(98304) }
         // 128K: KV8 footprint is lazy mmap (11.17 KiB/tok) and shares RAM with SLRU above 16K,
-        // so a 16 GB Mac can select 131072 as long as KV8 is used (FP16 would floor the SLRU).
+        // so a 16 GB Mac can select 131072 as long as KV8 is used (FP16 would floor the SLRU keep ratio).
         if physGB >= 15.0 { opts.append(131072) }
         // 256K: opt-in (Q4H_ALLOW_256K=1). With the compact indexer raw prefix release
         // (MADV_FREE_REUSABLE in the engine) 256K phase3 is ~same footprint as 128K was.
