@@ -1399,6 +1399,7 @@ final class AnemllServerController: ObservableObject {
                     "headroom_mb": ceil.headroomMB,
                     "target_total_ram_gb": ceil.targetTotalRamGB,
                     "clamped": ceil.clamped,
+                    "floor_hit": ceil.floorHit,
                     "wired_mb": ceil.wiredMiB.rounded(),
                     "compressor_mb": ceil.compressorMiB.rounded(),
                     "internal_mb": ceil.internalMiB.rounded(),
@@ -1473,11 +1474,11 @@ final class AnemllServerController: ObservableObject {
                 return []
             }()
             // Burst speculative edit: client-supplied predicted assistant output. Greedy only (temperature 0);
-            // Q4H_BURST_EDIT=0 disables for A/B. Non-greedy requests ignore `prediction` (behaves as before).
+            // opt-in via Q4H_BURST_EDIT=1. Non-greedy requests ignore `prediction` (behaves as before).
             let predictionText = OpenAIServerHelpers.extractPrediction(json["prediction"])
             let burstGateOn: Bool = {
-                guard let e = ProcessInfo.processInfo.environment["Q4H_BURST_EDIT"] else { return true }
-                return e != "0"
+                guard let e = ProcessInfo.processInfo.environment["Q4H_BURST_EDIT"]?.lowercased() else { return false }
+                return e == "1" || e == "on" || e == "true"
             }()
             var predictionTokens: [Int32] = []
             if burstGateOn && sampling.temperature <= 0 && !predictionText.isEmpty {

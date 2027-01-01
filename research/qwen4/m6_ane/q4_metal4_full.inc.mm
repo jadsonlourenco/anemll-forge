@@ -18,6 +18,7 @@
 #endif
 #include <Accelerate/Accelerate.h>
 #include "q4_predict.h"
+#include "q4_idx_raw_madv.h"
 #if TARGET_OS_IOS
 #include <os/proc.h>
 #else
@@ -316,13 +317,7 @@ static void m4_idx_raw_release_dead(id<MTLBuffer> buf, size_t *freed, size_t dea
         return e ? atoi(e) != 0 : 1;
     }();
     if (!enabled || !buf || !freed || !buf.contents) return;
-    constexpr size_t kPage = 16384;
-    // Keep the last 4096 tokens of raw per layer resident (2 MiB): protects
-    // verify/MTP rewinds that replay a few positions without re-writing raw.
-    constexpr size_t kKeepTailRows = 4096;
-    constexpr size_t kKeepTailBytes = kKeepTailRows * 128u * sizeof(float);
-    size_t end = dead_bytes > kKeepTailBytes ? (dead_bytes - kKeepTailBytes) & ~(kPage - 1) : 0;
-    if (end > buf.length) end = buf.length & ~(kPage - 1);
+    const size_t end = q4_idx_raw::release_end(dead_bytes, buf.length);
     if (end <= *freed) return;
     if (::madvise((uint8_t *)buf.contents + *freed, end - *freed, MADV_FREE_REUSABLE) == 0) {
         *freed = end;
@@ -335,6 +330,23 @@ static void m4_idx_raw_release_dead(id<MTLBuffer> buf, size_t *freed, size_t dea
     } else {
         static bool warned = false;
         if (!warned) { warned = true; fprintf(stderr, "[q4h_m4] idx raw MADV_FREE_REUSABLE failed: %s\n", strerror(errno)); }
+    }
+}
+
+// A continuation that starts below the already released boundary (a rewind that
+// skipped reset / restore_prompt_state and landed more than the resident tail
+// back) would write rows into pages still marked MADV_FREE_REUSABLE. Darwin
+// requires MADV_FREE_REUSE before those pages are used again; reclaim the whole
+// released prefix and reset the boundary so the later release starts from 0.
+static void m4_idx_raw_prepare_write(id<MTLBuffer> buf, size_t *freed, size_t write_offset) {
+    if (!buf || !freed || !buf.contents) return;
+    if (!q4_idx_raw::write_needs_reuse(write_offset, *freed)) return;
+    const size_t reuse_len = *freed;
+    if (::madvise((uint8_t *)buf.contents, reuse_len, MADV_FREE_REUSE) == 0) {
+        *freed = 0;
+    } else {
+        static bool warned = false;
+        if (!warned) { warned = true; fprintf(stderr, "[q4h_m4] idx raw MADV_FREE_REUSE failed: %s\n", strerror(errno)); }
     }
 }
 
@@ -7385,6 +7397,8 @@ static inline bool m4_m3u_append_qsa_index_cb(
     auto &idx = s->m3u_qsa_idx[q];
     if (!idx.raw || !idx.pooled || qa.pos_start > idx.filled ||
         qa.pos_start >= (uint32_t)s->max_ctx || qa.T > (uint32_t)s->max_ctx - qa.pos_start) return false;
+    m4_idx_raw_prepare_write(idx.raw, &idx.raw_freed_bytes,
+                             (size_t)qa.pos_start * q4_idx_raw::kRowBytes);
     if (cb) {
         m4_encode_dense_mm_cb(cb, enc, s, eng->dev, idx.k_proj, eng->buf_cur_f32, 0,
                               idx.raw, (size_t)qa.pos_start * 128u * sizeof(float), (int)qa.T, 0, 1.0f, reuse_x_f16);
@@ -7397,7 +7411,7 @@ static inline bool m4_m3u_append_qsa_index_cb(
     // Rows below the block of qa.pos_start are dead (already pooled; only the
     // current 4-token block is read by qsa_index_pool).
     m4_idx_raw_release_dead(idx.raw, &idx.raw_freed_bytes,
-                            (size_t)(qa.pos_start / 4u) * 4u * 128u * sizeof(float));
+                            q4_idx_raw::dead_bytes(qa.pos_start));
     const uint32_t n = idx.filled / 4u - qa.pos_start / 4u;
     if (n > 0u) {
         q4h_ensure_mrope_buf(eng, (int)(qa.pos_start + qa.T + 16));
@@ -8113,6 +8127,8 @@ static bool m4_append_draft_index(q4h_engine_t *eng, q4_m4_state *s, id<MTLCompu
     auto &idx = s->draft_index;
     if (!idx.raw || !qa.T || qa.pos_start > idx.filled || qa.pos_start >= uint32_t(s->max_ctx) ||
         qa.T > uint32_t(s->max_ctx) - qa.pos_start) return false;
+    m4_idx_raw_prepare_write(idx.raw, &idx.raw_freed_bytes,
+                             size_t(qa.pos_start) * q4_idx_raw::kRowBytes);
     if (cb) {
         m4_encode_dense_mm_cb(cb, enc, s, eng->dev, idx.key, eng->buf_cur_f32, 0, idx.raw,
                               size_t(qa.pos_start) * 128 * sizeof(float), (int)qa.T, 0, 1.0f, reuse_x_f16);
@@ -8124,7 +8140,7 @@ static bool m4_append_draft_index(q4h_engine_t *eng, q4_m4_state *s, id<MTLCompu
     idx.filled = qa.pos_start + qa.T;
     const uint32_t first_blk = std::min(idx.pooled_blocks, qa.pos_start / 4u);
     m4_idx_raw_release_dead(idx.raw, &idx.raw_freed_bytes,
-                            (size_t)first_blk * 4u * 128u * sizeof(float));
+                            q4_idx_raw::dead_bytes(first_blk * 4u));
     const uint32_t end_blk = idx.filled / 4u;
     if (end_blk > first_blk) {
         const uint32_t n = end_blk - first_blk;
@@ -15656,6 +15672,8 @@ static int m4_decode_step_chained_impl(
                 m4_encode_dense_mm(ecu, s, eng->dev, L.attn_k, eng->buf_cur_f32, 0, s->buf_k_in, 0, cu_sub);
                 m4_encode_dense_mm(ecu, s, eng->dev, L.attn_v, eng->buf_cur_f32, 0, s->buf_v_in, 0, cu_sub);
                 if (track_draft_idx) {
+                    m4_idx_raw_prepare_write(s->draft_index.raw, &s->draft_index.raw_freed_bytes,
+                                             (size_t)(pos0 + 1) * q4_idx_raw::kRowBytes);
                     m4_encode_dense_mm(ecu, s, eng->dev, s->draft_index.key, eng->buf_cur_f32, 0,
                                        s->draft_index.raw, (size_t)(pos0 + 1) * 128u * sizeof(float), cu_sub);
                 }
@@ -15939,6 +15957,8 @@ static int m4_decode_step_chained_impl(
         const uint32_t bonus_pos = (uint32_t)pos0 + out.n_keep;
         idx.pooled_blocks = std::min(idx.pooled_blocks, (uint32_t)(pos0 + 1) / 4u);
         if (!skip_draft && out.stop_draft == 0u) {
+            m4_idx_raw_prepare_write(idx.raw, &idx.raw_freed_bytes,
+                                     (size_t)bonus_pos * q4_idx_raw::kRowBytes);
             memcpy((float *)idx.raw.contents + (size_t)bonus_pos * 128u,
                    idx.scratch_row.contents, 128u * sizeof(float));
             idx.filled = bonus_pos + 1u;

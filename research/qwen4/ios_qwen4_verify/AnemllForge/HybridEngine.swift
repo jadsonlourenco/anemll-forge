@@ -40,7 +40,7 @@ func hybridAvailMemMBPublic() -> Double {
     PlatformMemory.availableMemoryMB()
 }
 
-// MARK: - Experiment B: pressure-aware auto RAM ceiling at boot (default ON; Q4H_AUTO_RAM_CEIL=0 kill-switch)
+// MARK: - Experiment B: pressure-aware auto RAM ceiling at boot (opt-in: Q4H_AUTO_RAM_CEIL=1)
 
 struct AutoRamCeilInfo: Sendable {
     let configuredMiB: Int
@@ -50,6 +50,7 @@ struct AutoRamCeilInfo: Sendable {
     let headroomMB: Double
     let targetTotalRamGB: Double
     let clamped: Bool
+    let floorHit: Bool
     let physicalMiB: Double
     let freeMiB: Double
     let speculativeMiB: Double
@@ -145,18 +146,25 @@ func hybridPressureSnapshot() -> AutoRamPressureSnapshot {
 }
 
 /// Clamps the boot SLRU/cache budget to what fits in pressure-aware available RAM after headroom.
-/// Env gates: default ON; Q4H_AUTO_RAM_CEIL=0 (or off/false) is the kill-switch (returns configuredMiB untouched,
-/// no log, no /health field); Q4H_AUTO_RAM_CEIL=1 is also accepted as ON for compatibility.
+/// Env gates: opt-in — enabled only when Q4H_AUTO_RAM_CEIL=1 (or on/true). When unset, 0, off or
+/// false the gate is off (returns configuredMiB untouched, no log, no /health field).
 /// Q4H_AUTO_RAM_HEADROOM_MB overrides the headroom (default 2560 MiB = 1280 MiB Metal scratch/activation headroom
 /// required by the engine + 1024 MiB fixed engine base (MTP 432 + small_weights 490 + GDN 88, engine.mm:3402)
 /// + 256 MiB boot margin); Q4H_AUTO_RAM_CEIL_MIN_MIB overrides the 1280 MiB engine floor.
 /// Clamp is downward-only: it compares configured SLRU MiB against pressureAvailable - headroom and never raises it.
-/// Calibration on M4 16 GB (SLRU 4032 MiB): idle / 1.5 GiB / 2 GiB anonymous hogs -> pressure_avail 7.8-8.5 GiB,
-/// no clamp; 4 GiB -> 5929 MiB -> clamp 3328 MiB; 6 GiB -> 4570 MiB -> 1984 MiB; 10 GiB -> 4538 MiB -> 1920 MiB;
-/// legacy free+inactive+purgeable stayed 5097-8051 MB across those states (still reported as avail_mb).
+/// The formula is deliberately conservative: it treats compressible anonymous memory as unavailable (it is not
+/// "free RAM"), so it can clamp earlier than the OS would; that is the intended direction.
+/// When the computed safe value falls below the floor, the floor is still applied and a separate WARNING line is
+/// logged plus `floor_hit=true` in /health, because the boot can still swap under that pressure.
+/// Measured on this branch (M4 16 GB, ctx 131072, KV8, configured SLRU 4032 MiB):
+/// idle -> pressure_avail 11,107 MiB, safe 8,547 -> no clamp; 5.5 GiB anonymous hog ->
+/// pressure_avail 5,863 MiB, safe 3,303 -> clamped to 3,264 MiB (floor_hit=false);
+/// 7 GiB hog -> pressure_avail 3,835 MiB, safe 1,275 -> floor 1,280 MiB with a separate WARN
+/// and floor_hit=true. Legacy free+inactive+purgeable stayed ~6.8-9.5 GB in those states
+/// (still reported as avail_mb).
 func hybridApplyAutoRamCeil(configuredMiB: Int, targetTotalRamGB: Double) -> Int {
     let gate = getenv("Q4H_AUTO_RAM_CEIL").map { String(cString: $0).lowercased() }
-    if let gate, gate == "0" || gate == "off" || gate == "false" {
+    if !(gate == "1" || gate == "on" || gate == "true") {
         autoRamCeilLock.withLock { g_autoRamCeilInfo = nil }
         return configuredMiB
     }
@@ -174,13 +182,19 @@ func hybridApplyAutoRamCeil(configuredMiB: Int, targetTotalRamGB: Double) -> Int
     let safeRaw = availMB - headroomMB
     var applied = configuredMiB
     var clamped = false
+    var floorHit = false
     if availMB > 0 && safeRaw < Double(configuredMiB) {
         let rounded = Int((safeRaw / 64.0).rounded(.down)) * 64
-        let clampedMiB = max(min(floorMiB, configuredMiB), min(configuredMiB, rounded))
+        let effectiveFloor = min(floorMiB, configuredMiB)
+        floorHit = rounded < effectiveFloor
+        let clampedMiB = max(effectiveFloor, min(configuredMiB, rounded))
         if clampedMiB < configuredMiB {
             applied = clampedMiB
             clamped = true
             print(String(format: "[AUTO-RAM-CEIL] WARNING: configured RAM target %.2f GB (SLRU %d MiB) exceeds safe boot ceiling: pressure_avail=%.0f MiB - headroom=%.0f MiB -> applied SLRU %d MiB (clamped -%d MiB)", targetTotalRamGB, configuredMiB, availMB, headroomMB, applied, configuredMiB - applied))
+        }
+        if floorHit {
+            print(String(format: "[AUTO-RAM-CEIL] WARNING: floor hit: safe %.0f MiB is below the floor %d MiB -> applied SLRU %d MiB; boot may still swap under this pressure", safeRaw, effectiveFloor, applied))
         }
     }
     let prefix = clamped ? "WARN" : "OK"
@@ -192,7 +206,7 @@ func hybridApplyAutoRamCeil(configuredMiB: Int, targetTotalRamGB: Double) -> Int
     autoRamCeilLock.withLock {
         g_autoRamCeilInfo = AutoRamCeilInfo(configuredMiB: configuredMiB, appliedMiB: applied,
                                             availableMB: legacyAvailMB, availablePressureMiB: availMB,
-                                            headroomMB: headroomMB, targetTotalRamGB: targetTotalRamGB, clamped: clamped,
+                                            headroomMB: headroomMB, targetTotalRamGB: targetTotalRamGB, clamped: clamped, floorHit: floorHit,
                                             physicalMiB: snap.physicalMiB, freeMiB: snap.freeMiB,
                                             speculativeMiB: snap.speculativeMiB, activeMiB: snap.activeMiB,
                                             inactiveMiB: snap.inactiveMiB, wiredMiB: snap.wiredMiB,
@@ -4379,7 +4393,7 @@ actor Qwen4HybridSession {
         let copyOn = Self.copyDrafts && aneLayerMask == 0 && lookupMin == 0
         // Burst speculative edit: client-supplied predicted output tokens go into the same exact verify batch
         // (verified against the target; only tokens matching the target's own prediction are accepted).
-        let useBurst = !predictedDrafts.isEmpty
+        let useBurst = !predictedDrafts.isEmpty && !allowFinish && !Self.draftLog
         var usedCopy = false, copyWasShort = false, kvHasPos0 = false
         if useBurst {
             let got = min(capDrafts, predictedDrafts.count)
@@ -4511,7 +4525,7 @@ actor Qwen4HybridSession {
                 pos = pos0 + nAcc + 1
                 msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tc0) * 1e3
                 if usedCopy { q4h_m4_copy_outcome(eng, true, copyWasShort, Int32(nDrafts), nAccOut) }
-                if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) \(useBurst ? "burst" : "copied")") }
+                if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) \(useBurst ? "burst" : "copied")"); fflush(stdout) }
                 return Array(verifyBatch[1..<(nAcc + 1)]) + [tgtOut[nAcc]]
             }
         }
@@ -4542,7 +4556,7 @@ actor Qwen4HybridSession {
                 pos = pos0 + nKeep
                 msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tc0) * 1e3
                 if copyOn { q4h_m4_copy_outcome(eng, false, false, 0, 0) }
-                if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) chained") }
+                if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) chained"); fflush(stdout) }
 
                 let bonusTok = tgtOut[nAcc]
                 if gotNext > 0 {
@@ -4575,7 +4589,7 @@ actor Qwen4HybridSession {
             nAcc += 1
         }
         if Self.draftLog { print("DLOG \(nAcc) " + logMargins.map { String(format: "%.3f", $0) }.joined(separator: " ")) }
-        if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) \(usedCopy ? "copied-unchained" : "unchained")") }
+        if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) \(usedCopy ? "copied-unchained" : "unchained")"); fflush(stdout) }
         if copyOn { q4h_m4_copy_outcome(eng, usedCopy, copyWasShort, usedCopy ? Int32(nDrafts) : 0, usedCopy ? Int32(nAcc) : 0) }
         mtpCycles += 1
         mtpDraftedTotal += nDrafts
@@ -5597,13 +5611,13 @@ actor Qwen4HybridSession {
         }()
         var decodeLoopIdx = 0
         let effMaxNew = max(1, min(maxNewTokens, max(1, ctxLimit - pos)))
-        // Burst speculative edit: verify client-supplied predicted output tokens (greedy only, Q4H_BURST_EDIT=0
-        // disables). Prediction must align with the model's first generated token; any mismatch falls back to
+        // Burst speculative edit: verify client-supplied predicted output tokens (greedy only,
+        // opt-in Q4H_BURST_EDIT=1). Prediction must align with the model's first generated token; any mismatch falls back to
         // normal decoding. Emission always uses the target's own argmax rows; note the batched verify argmax is not
         // bit-invariant to batch row count T (see burstCapture gate below), which can flip near-ties vs normal MTP.
         let burstGateOn: Bool = {
-            guard let e = getenv("Q4H_BURST_EDIT") else { return true }
-            return String(cString: e) != "0"
+            guard let e = getenv("Q4H_BURST_EDIT").map({ String(cString: $0).lowercased() }) else { return false }
+            return e == "1" || e == "on" || e == "true"
         }()
         // Exactness gate: burst verify changes the verify-batch row pattern, and the target's batched
         // verify argmax is not bit-invariant to that pattern, so it can flip near-ties versus the normal
@@ -5613,6 +5627,13 @@ actor Qwen4HybridSession {
             && reusedToks == 0)
         var burstOn = burstCapture && predictionTokens.first == nextTok
         var burstCursor = burstOn ? 1 : 0
+        if burstGateOn, getenv("Q4H_BURST_LOG") != nil {
+            let pFirst = predictionTokens.first ?? -1
+            let pText = pFirst >= 0 ? String(decoding: detokenizeBytes(pFirst), as: UTF8.self) : ""
+            let nText = String(decoding: detokenizeBytes(nextTok), as: UTF8.self)
+            print("[burst] gate=on capture=\(burstCapture) temp=\(sampling.temperature) mtp=\(enableMtp) reused=\(reusedToks) predToks=\(predictionTokens.count) first=\(pFirst) \(String(reflecting: pText)) nextTok=\(nextTok) \(String(reflecting: nText)) match=\(predictionTokens.first == nextTok)")
+            fflush(stdout)
+        }
         while genCount < effMaxNew && !hitEog && !stoppedBySeq && pos < ctxLimit {
             if await shouldStop() { break }
 
